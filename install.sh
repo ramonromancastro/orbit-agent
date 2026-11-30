@@ -300,7 +300,7 @@ read_config_value() {
 validate_timer_span() {
     local key="$1" value="$2" allow_zero="${3:-false}" numeric
     if [[ ! "${value}" =~ ^[0-9]+(us|ms|s|min|h|d|w)?$ ]]; then
-        log_error "Invalid ${key}='${value}'. Use an integer systemd time span such as 30s, 2min, or 1h."
+        log_error "Invalid ${key}='${value}'. Use integer seconds (e.g. 120) or a time span such as 30s, 2min, or 1h."
         exit 1
     fi
 
