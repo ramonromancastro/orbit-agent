@@ -8,6 +8,7 @@ Compatible with standard Python 3.6+ (No external dependencies).
 import argparse
 import hashlib
 import json
+import math
 import os
 import shutil
 import socket
@@ -30,6 +31,30 @@ VAR_DIR = Path("/var/lib/orbit-agent")
 UUID_FILE = VAR_DIR / "node_uuid"
 STATE_FILE = VAR_DIR / "state.json"
 
+# --- TIMEOUT CONFIGURATION ---
+# Each timeout can be overridden with its CLI option or service environment variable.
+# Precedence is CLI > environment > these defaults.
+TIMEOUT_SETTINGS: Dict[str, Tuple[str, str, float]] = {
+    "http_request": ("--http-timeout", "ORBIT_HTTP_TIMEOUT", 20),
+    "ip_probe": ("--ip-probe-timeout", "ORBIT_IP_PROBE_TIMEOUT", 2),
+    "package_scan": ("--package-scan-timeout", "ORBIT_PACKAGE_SCAN_TIMEOUT", 120),
+    "reboot_check": ("--reboot-check-timeout", "ORBIT_REBOOT_CHECK_TIMEOUT", 15),
+    "reboot_command": ("--reboot-command-timeout", "ORBIT_REBOOT_COMMAND_TIMEOUT", 10),
+    "package_update": ("--package-update-timeout", "ORBIT_PACKAGE_UPDATE_TIMEOUT", 900),
+}
+
+
+def positive_timeout(value: str) -> float:
+    """Parse a positive, finite timeout expressed in seconds."""
+    try:
+        timeout = float(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("timeout must be a positive number of seconds")
+    if not math.isfinite(timeout) or timeout <= 0:
+        raise argparse.ArgumentTypeError("timeout must be a positive number of seconds")
+    return timeout
+
+
 # --- CLI ARGUMENT PARSING ---
 def parse_arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Orbit Enterprise Linux Agent")
@@ -38,10 +63,43 @@ def parse_arguments() -> argparse.Namespace:
     parser.add_argument("-c", "--ssl-cert", help="Path to custom SSL public certificate (.crt)")
     parser.add_argument("-k", "--insecure", action="store_true", help="Ignore SSL certificate validation errors")
     parser.add_argument("--tags", help="Comma-separated group tags")
+    for name, (option, env_name, default) in TIMEOUT_SETTINGS.items():
+        parser.add_argument(
+            option,
+            dest=name,
+            type=positive_timeout,
+            metavar="SECONDS",
+            help=f"Timeout in seconds (environment: {env_name}; default: {default:g})",
+        )
     return parser.parse_args()
 
 
 args = parse_arguments()
+
+
+def resolve_timeouts(parsed_args: argparse.Namespace) -> Dict[str, float]:
+    """Resolve each timeout using CLI, environment, then its built-in default."""
+    timeouts: Dict[str, float] = {}
+    for name, (_, env_name, default) in TIMEOUT_SETTINGS.items():
+        cli_value = getattr(parsed_args, name)
+        env_value = os.getenv(env_name)
+        if cli_value is not None:
+            timeouts[name] = cli_value
+        elif env_value:
+            try:
+                timeouts[name] = positive_timeout(env_value)
+            except argparse.ArgumentTypeError:
+                print(
+                    f"[WARN] Invalid {env_name}={env_value!r}; using default {default:g} seconds.",
+                    file=sys.stderr,
+                )
+                timeouts[name] = default
+        else:
+            timeouts[name] = default
+    return timeouts
+
+
+TIMEOUTS: Dict[str, float] = resolve_timeouts(args)
 
 # --- ENVIRONMENT CONFIGURATION (Precedence: CLI > ENV > Default) ---
 ORBIT_SERVER_URL: str = (args.url or os.getenv("ORBIT_SERVER_URL", "http://127.0.0.1:8000")).rstrip("/")
@@ -148,7 +206,7 @@ def api_request(endpoint: str, method: str = "GET", payload: Optional[Dict[str, 
     try:
         ctx = get_ssl_context()
         urlopen_kwargs = {"context": ctx} if ctx else {}
-        with urllib.request.urlopen(req, timeout=20, **urlopen_kwargs) as response:
+        with urllib.request.urlopen(req, timeout=TIMEOUTS["http_request"], **urlopen_kwargs) as response:
             raw = response.read().decode("utf-8")
             return json.loads(raw) if raw else {}
     except urllib.error.HTTPError as e:
@@ -162,7 +220,7 @@ def api_request(endpoint: str, method: str = "GET", payload: Optional[Dict[str, 
 def get_ip_address() -> str:
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
-            s.settimeout(2.0)
+            s.settimeout(TIMEOUTS["ip_probe"])
             s.connect(("8.8.8.8", 80))
             return s.getsockname()[0]
     except Exception:
@@ -261,7 +319,7 @@ def _check_updates_rhel(pkg_mgr: str) -> List[Dict[str, Any]]:
             stderr=subprocess.PIPE,
             universal_newlines=True,
             env=clean_env,
-            timeout=120
+            timeout=TIMEOUTS["package_scan"]
         )
         if sec_res.returncode in (0, 100):
             for line in sec_res.stdout.splitlines():
@@ -285,7 +343,7 @@ def _check_updates_rhel(pkg_mgr: str) -> List[Dict[str, Any]]:
             stderr=subprocess.PIPE,
             universal_newlines=True,
             env=clean_env,
-            timeout=120
+            timeout=TIMEOUTS["package_scan"]
         )
         if gen_res.returncode in (0, 100):
             for raw_line in gen_res.stdout.splitlines():
@@ -331,7 +389,7 @@ def _check_updates_debian() -> List[Dict[str, Any]]:
             ["sudo", "-n", "/usr/bin/dpkg", "--print-architecture"],
             stdout=subprocess.PIPE,
             universal_newlines=True,
-            timeout=5
+            timeout=TIMEOUTS["package_scan"]
         )
         if dpkg_arch.returncode == 0:
             arch = dpkg_arch.stdout.strip()
@@ -340,7 +398,7 @@ def _check_updates_debian() -> List[Dict[str, Any]]:
 
     # Refresco con timeout
     try:
-        subprocess.run(["sudo", "-n", "/usr/bin/apt-get", "update", "-qq"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=clean_env, timeout=90)
+        subprocess.run(["sudo", "-n", "/usr/bin/apt-get", "update", "-qq"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=clean_env, timeout=TIMEOUTS["package_scan"])
     except subprocess.TimeoutExpired:
         print("[WARN] Timeout updating apt repositories", file=sys.stderr)
 
@@ -351,7 +409,7 @@ def _check_updates_debian() -> List[Dict[str, Any]]:
             stderr=subprocess.PIPE,
             universal_newlines=True,
             env=clean_env,
-            timeout=60
+            timeout=TIMEOUTS["package_scan"]
         )
         for line in res.stdout.splitlines():
             if line.startswith("Inst "):
@@ -407,7 +465,7 @@ def check_needs_reboot() -> bool:
     nr_path = shutil.which("needs-restarting")
     if nr_path:
         try:
-            res = subprocess.run(["sudo", "-n", nr_path, "-r"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=15)
+            res = subprocess.run(["sudo", "-n", nr_path, "-r"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TIMEOUTS["reboot_check"])
             if res.returncode == 1:
                 return True
         except Exception:
@@ -438,7 +496,7 @@ def execute_task(task: Dict[str, Any]) -> Tuple[str, str]:
                 stderr=subprocess.STDOUT,
                 universal_newlines=True,
                 env=clean_env,
-                timeout=10
+                timeout=TIMEOUTS["reboot_command"]
             )
             log_output = res.stdout or "Reboot scheduled successfully for +1 minute."
             status = "success" if res.returncode == 0 else "failed"
@@ -450,10 +508,10 @@ def execute_task(task: Dict[str, Any]) -> Tuple[str, str]:
     elif action == "update" and packages:
         # Prevenir inyección de flags: no permitir paquetes que comiencen con '-'
         safe_pkgs = [
-            p for p in packages 
+            p for p in packages
             if p and not p.startswith("-") and all(c.isalnum() or c in "-._:+" for c in p)
         ]
-        
+
         cmd: List[str] = []
         if shutil.which("dnf"):
             cmd = ["sudo", "-n", "/usr/bin/dnf", "update", "-y"] + safe_pkgs
@@ -464,19 +522,19 @@ def execute_task(task: Dict[str, Any]) -> Tuple[str, str]:
 
         if cmd and safe_pkgs:
             try:
-                # Timeout generoso de 15 minutos para descargas e instalaciones masivas
+                # Timeout generoso para descargas e instalaciones masivas
                 proc = subprocess.run(
-                    cmd, 
-                    stdout=subprocess.PIPE, 
-                    stderr=subprocess.STDOUT, 
-                    universal_newlines=True, 
-                    env=clean_env, 
-                    timeout=900
+                    cmd,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    universal_newlines=True,
+                    env=clean_env,
+                    timeout=TIMEOUTS["package_update"]
                 )
                 log_output = proc.stdout
                 status = "success" if proc.returncode == 0 else "failed"
             except subprocess.TimeoutExpired:
-                log_output = "Execution timed out (exceeded 15 minutes limit)."
+                log_output = f"Execution timed out after {TIMEOUTS['package_update']:g} seconds."
             except Exception as e:
                 log_output = f"Exception during update execution: {e}"
         else:
@@ -500,7 +558,7 @@ def execute_task(task: Dict[str, Any]) -> Tuple[str, str]:
 def send_node_report(reboot_in_progress: bool = False) -> None:
     """Inspects and reports current node state post-execution."""
     state = get_last_state()
-    
+
     # Si acabamos de programar un reinicio exitoso, needs_reboot debe ser False
     needs_reboot = False if reboot_in_progress else check_needs_reboot()
 

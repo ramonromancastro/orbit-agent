@@ -170,6 +170,14 @@ ORBIT_SSL_CERT=${SSL_CERT}
 # Explicitly disables TLS certificate verification. Warning: Use only in staging or testing labs; never enable in production environments as it exposes communications to Man-in-the-Middle (MITM) risks.
 # Format: Boolean (true|false)
 ORBIT_IGNORE_SSL_ERRORS=${IGNORE_SSL}
+
+# Timeout values in seconds. These defaults can be changed here or overridden per run with CLI options.
+ORBIT_HTTP_TIMEOUT=20
+ORBIT_IP_PROBE_TIMEOUT=2
+ORBIT_PACKAGE_SCAN_TIMEOUT=120
+ORBIT_REBOOT_CHECK_TIMEOUT=15
+ORBIT_REBOOT_COMMAND_TIMEOUT=10
+ORBIT_PACKAGE_UPDATE_TIMEOUT=900
 EOF
     chmod 0600 "${SYSCONFIG_FILE}"
     log_success "Generated new system configuration."
@@ -226,12 +234,10 @@ EnvironmentFile=-/etc/default/orbit-agent
 EnvironmentFile=-/etc/sysconfig/orbit-agent
 
 ExecStart=/usr/bin/python3 /opt/orbit-agent/orbit_agent.py
-StandardOutput=syslog
-StandardError=syslog
 SyslogIdentifier=orbit-agent
 
 # Security Hardening Directives
-ProtectSystem=false
+ProtectSystem=full
 ProtectHome=true
 ReadOnlyPaths=${APP_DIR}
 ReadWritePaths=${VAR_DIR}
@@ -250,13 +256,13 @@ Description=Timer for Orbit Enterprise Agent
 
 [Timer]
 # Wait 2 minutes after system boot before the first execution
-OnBootSec=5min
+OnBootSec=2min
 
-# Execute the agent every 60 minutes
-OnUnitActiveSec=60min
+# Execute the agent every 10 minutes
+OnUnitActiveSec=10min
 
 # Add a random delay of up to 30 seconds to distribute network load
-RandomizedDelaySec=60
+RandomizedDelaySec=30
 Unit=orbit-agent.service
 
 [Install]
@@ -266,7 +272,8 @@ EOF
 chmod 0644 "${TIMER_FILE}"
 
 systemctl daemon-reload
-systemctl enable --now orbit-agent.timer
+systemctl enable orbit-agent.service
+systemctl enable orbit-agent.timer
 log_success "Service unit installed and enabled."
 
 printf "\n"

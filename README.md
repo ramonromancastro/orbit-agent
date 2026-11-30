@@ -1,10 +1,4 @@
 # Orbit Enterprise Agent
-
-![GitHub Release](https://img.shields.io/github/v/release/ramonromancastro/orbit-agent?include_prereleases&color=blue&sort=date)
-![Downloads](https://img.shields.io/github/downloads/ramonromancastro/orbit-agent/total?color=brightgreen)
-![GitHub License](https://img.shields.io/github/license/ramonromancastro/orbit-agent)
-![Python](https://img.shields.io/badge/Python-3.6%2B-blueviolet)
-
 **Orbit Enterpise Agent** (`orbit-agent`) is a lightweight, low-footprint Linux client agent engineered to communicate with **Orbit Enterprise Server**. It runs locally on managed endpoints to collect hardware/OS telemetry, inspect security updates and errata (RPM/DEB), schedule unattended patching tasks, and monitor pending system reboots without requiring inbound network ports or persistent SSH keys.
 
 ## 📋 Table of Contents
@@ -102,6 +96,20 @@ The agent daemon reads low-level network, authentication, and TLS parameters dir
 | `ORBIT_TAGS` | Comma-separated list | *(None)* | Group and environment identifiers assigned to the node (e.g., `production,http,database`) used for task filtering, batch targeting, and dashboard categorization. |
 | `ORBIT_SSL_CERT` | Filesystem Path | *(None)* | Absolute path to a custom Certificate Authority (CA) root bundle or public server certificate (e.g., `/opt/orbit/orbit.crt`). Required when connecting to an internal orchestrator secured with a private/self-signed enterprise CA. |
 | `ORBIT_IGNORE_SSL_ERRORS` | Boolean (`true`/`false`) | `false` | Explicitly disables TLS certificate verification. **Warning:** Use only in staging or testing labs; never enable in production environments as it exposes communications to Man-in-the-Middle (MITM) risks. |
+| `ORBIT_HTTP_TIMEOUT` | Seconds | `20` | Maximum duration of an HTTP request to the Orbit server. |
+| `ORBIT_IP_PROBE_TIMEOUT` | Seconds | `2` | Maximum duration of the outbound socket probe used to detect the node's IP address. |
+| `ORBIT_PACKAGE_SCAN_TIMEOUT` | Seconds | `120` | Maximum duration of package scan operations across distributions, including update discovery and repository refresh. |
+| `ORBIT_REBOOT_CHECK_TIMEOUT` | Seconds | `15` | Maximum duration of the `needs-restarting` reboot check. |
+| `ORBIT_REBOOT_COMMAND_TIMEOUT` | Seconds | `10` | Maximum duration of the shutdown command used to schedule a reboot. |
+| `ORBIT_PACKAGE_UPDATE_TIMEOUT` | Seconds | `900` | Maximum duration of package downloads and installation tasks (15 minutes). |
+
+Timeout values must be positive finite numbers, expressed in seconds; decimal values are supported. For a one-time override, pass the matching option directly to the agent executable. CLI values take precedence over service environment variables, which take precedence over the built-in defaults.
+
+```bash
+sudo /usr/bin/python3 /opt/orbit-agent/orbit_agent.py --http-timeout 30 --package-update-timeout 1800
+```
+
+The corresponding CLI options are `--http-timeout`, `--ip-probe-timeout`, `--package-scan-timeout`, `--reboot-check-timeout`, `--reboot-command-timeout`, and `--package-update-timeout`. The package scan timeout is shared by all supported distributions and package managers. If a timeout is omitted from both the command line and service config, the default in the table is used. Invalid timeout values in the service config are logged and fall back to that default.
 
 ## 🛠️ Service Management
 
