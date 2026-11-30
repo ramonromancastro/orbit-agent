@@ -3,8 +3,8 @@
 # Orbit Enterprise Agent - Bootstrap Installer
 #
 # Usage:
-#   sudo ./get_orbit_agent.sh [--version <tag>] [--dir <path>]
-#   curl -sSL https://raw.githubusercontent.com/.../get_orbit_agent.sh | sudo bash -s -- --version 1.2.3
+#   sudo ./get_orbit_agent.sh [--mode install|update] [--version <tag>]
+#   curl -sSL https://raw.githubusercontent.com/.../get_orbit_agent.sh | sudo bash -s -- --mode update
 # ==============================================================================
 
 set -euo pipefail
@@ -15,6 +15,7 @@ REPO_NAME="orbit-agent"
 GITHUB_REPO="${REPO_OWNER}/${REPO_NAME}"
 TARGET_DIR="/opt/orbit-agent"
 TARGET_VERSION="latest"
+MODE="install"
 
 # --- COLOR DEFINITIONS ---
 COLOR_RESET="\033[0m"
@@ -44,15 +45,17 @@ display_help() {
 Orbit Enterprise Agent - Bootstrap Installer
 
 Usage:
-  sudo ./get_orbit_agent.sh [OPTIONS]
+  sudo ./get_orbit_agent.sh [--mode install|update] [OPTIONS]
 
 Options:
+  --mode <MODE>          install (fresh setup) or update (existing installation)
   -v, --version <tag>    Specify release tag (e.g., 1.2.3). Default: latest
   -h, --help             Display this help message
 
 Examples:
   sudo ./get_orbit_agent.sh --version 1.0.0
   sudo ./get_orbit_agent.sh --version latest
+  sudo ./get_orbit_agent.sh --mode update
 EOF
     exit 0
 }
@@ -61,6 +64,22 @@ EOF
 PASSTHROUGH_ARGS=()
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --mode)
+            if [[ -z "${2:-}" || "${2:-}" == -* ]]; then
+                log_error "Missing value for argument: $1"
+                exit 1
+            fi
+            MODE="$2"
+            shift 2
+            ;;
+        --update)
+            MODE="update"
+            shift
+            ;;
+        --install)
+            MODE="install"
+            shift
+            ;;
         -v|--version)
             if [[ -z "${2:-}" || "${2:-}" == -* ]]; then
                 log_error "Missing value for argument: $1"
@@ -80,9 +99,33 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [[ "${MODE}" != "install" && "${MODE}" != "update" ]]; then
+    log_error "Invalid mode '${MODE}'. Use 'install' or 'update'."
+    exit 1
+fi
+
 # --- PRE-FLIGHT CHECKS ---
 if [[ "$(id -u)" -ne 0 ]]; then
     log_error "This script must be executed as root or via sudo."
+    exit 1
+fi
+
+installation_exists() {
+    [[ -e "/etc/systemd/system/orbit-agent.service" || \
+       -e "/etc/systemd/system/orbit-agent.timer" || \
+       -d "/etc/systemd/system/orbit-agent.service.d" || \
+       -d "/etc/systemd/system/orbit-agent.timer.d" || \
+       -e "/var/lib/orbit-agent/node_uuid" || \
+       -e "/var/lib/orbit-agent/state.json" ]]
+}
+
+if [[ "${MODE}" == "install" ]] && installation_exists; then
+    log_error "An Orbit Agent installation already exists. Use --mode update to update it."
+    exit 1
+fi
+
+if [[ "${MODE}" == "update" ]] && ! installation_exists; then
+    log_error "No existing Orbit Agent installation was found. Use --mode install for a fresh setup."
     exit 1
 fi
 
@@ -124,11 +167,23 @@ fi
 # --- DOWNLOAD AND UNPACK ---
 log_info "Downloading source archive..."
 mkdir -p "${TARGET_DIR}"
+STAGING_DIR="$(mktemp -d)"
+trap 'rm -rf -- "${STAGING_DIR}"' EXIT
 
-if ! curl -sSL --fail "${TARBALL_URL}" | tar -xz -C "${TARGET_DIR}" --strip-components=1; then
+if ! curl -sSL --fail "${TARBALL_URL}" | tar -xz -C "${STAGING_DIR}" --strip-components=1; then
     log_error "Failed to download or extract release package. Ensure tag '${TARGET_VERSION}' exists."
     exit 1
 fi
+
+shopt -s dotglob nullglob
+for STAGED_ENTRY in "${STAGING_DIR}"/*; do
+    if ! cp -a -- "${STAGED_ENTRY}" "${TARGET_DIR}/"; then
+        shopt -u dotglob nullglob
+        log_error "Failed to copy the extracted release into ${TARGET_DIR}."
+        exit 1
+    fi
+done
+shopt -u dotglob nullglob
 
 log_success "Source archive unpacked successfully into ${TARGET_DIR}"
 
@@ -141,7 +196,7 @@ fi
 
 log_info "Executing internal system provisioner (install.sh)..."
 chmod +x "${INSTALL_SCRIPT}"
-"${INSTALL_SCRIPT}" "${PASSTHROUGH_ARGS[@]}"
+"${INSTALL_SCRIPT}" --mode "${MODE}" "${PASSTHROUGH_ARGS[@]}"
 
 printf "\n"
 log_success "Orbit Enterprise Agent bootstrap finished successfully."

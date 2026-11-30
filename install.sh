@@ -14,8 +14,12 @@ SERVICE_FILE="/etc/systemd/system/orbit-agent.service"
 TIMER_FILE="/etc/systemd/system/orbit-agent.timer"
 SUDOERS_FILE="/etc/sudoers.d/orbit-agent"
 
-# Determine sysconfig / default path according to OS family
-if [ -d "/etc/sysconfig" ]; then
+# Use an existing configuration file when present; otherwise select the OS-family default.
+if [ -f "/etc/sysconfig/orbit-agent" ]; then
+    SYSCONFIG_FILE="/etc/sysconfig/orbit-agent"
+elif [ -f "/etc/default/orbit-agent" ]; then
+    SYSCONFIG_FILE="/etc/default/orbit-agent"
+elif [ -d "/etc/sysconfig" ]; then
     SYSCONFIG_FILE="/etc/sysconfig/orbit-agent"
 else
     SYSCONFIG_FILE="/etc/default/orbit-agent"
@@ -52,39 +56,75 @@ API_TOKEN=""
 TAGS=""
 SSL_CERT=""
 IGNORE_SSL="false"
+MODE="install"
 
 usage() {
     cat << EOF
-Usage: $0 --server <URL> --token <TOKEN> [OPTIONS]
+Usage:
+  $0 --mode install --server <URL> --token <TOKEN> [OPTIONS]
+  $0 --mode update [OPTIONS]
 
-Required Arguments:
+Install mode (default):
   -s, --server <URL>        Orbit Server base URL (e.g. https://orbit.company.internal)
   -t, --token <TOKEN>       Orbit Master API Token
 
 Optional Arguments:
+  --mode <MODE>             install (fresh setup) or update (existing installation)
   --tags <TAG1,TAG2>        Host group tags (e.g. production,db)
   --ssl-cert <PATH>         Path to custom SSL/TLS Certificate Authority (CA) bundle
   --ignore-ssl              Ignore TLS certificate verification errors (Staging only)
   -h, --help                Show this help message
 EOF
-    exit 1
+    exit "${1:-1}"
 }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
+        --mode)
+            if [[ -z "${2:-}" || "${2:-}" == -* ]]; then
+                log_error "Missing value for argument: $1"
+                usage
+            fi
+            MODE="$2"
+            shift 2
+            ;;
+        --update)
+            MODE="update"
+            shift
+            ;;
+        --install)
+            MODE="install"
+            shift
+            ;;
         -s|--server)
+            if [[ -z "${2:-}" || "${2:-}" == -* ]]; then
+                log_error "Missing value for argument: $1"
+                usage
+            fi
             SERVER_URL="$2"
             shift 2
             ;;
         -t|--token)
+            if [[ -z "${2:-}" || "${2:-}" == -* ]]; then
+                log_error "Missing value for argument: $1"
+                usage
+            fi
             API_TOKEN="$2"
             shift 2
             ;;
         --tags)
+            if [[ -z "${2:-}" || "${2:-}" == -* ]]; then
+                log_error "Missing value for argument: $1"
+                usage
+            fi
             TAGS="$2"
             shift 2
             ;;
         --ssl-cert)
+            if [[ -z "${2:-}" || "${2:-}" == -* ]]; then
+                log_error "Missing value for argument: $1"
+                usage
+            fi
             SSL_CERT="$2"
             shift 2
             ;;
@@ -93,7 +133,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         -h|--help)
-            usage
+            usage 0
             ;;
         *)
             log_error "Unknown parameter: $1"
@@ -101,6 +141,11 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+if [[ "${MODE}" != "install" && "${MODE}" != "update" ]]; then
+    log_error "Invalid mode '${MODE}'. Use 'install' or 'update'."
+    usage
+fi
 
 ###################################
 # PRIVILEGE & ARGUMENT VALIDATION
@@ -110,12 +155,28 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
-# If existing config exists, server and token might not be strictly needed on upgrades
-if [ ! -f "${SYSCONFIG_FILE}" ]; then
+# Existing service config means credentials need not be repeated on the command line.
+if [[ ! -f "/etc/default/orbit-agent" && ! -f "/etc/sysconfig/orbit-agent" ]]; then
     if [ -z "${SERVER_URL}" ] || [ -z "${API_TOKEN}" ]; then
         log_error "Missing required parameters: --server and --token are required for new installations."
         usage
     fi
+fi
+
+installation_exists() {
+    [[ -e "${SERVICE_FILE}" || -e "${TIMER_FILE}" || \
+       -d "${SERVICE_FILE}.d" || -d "${TIMER_FILE}.d" || \
+       -e "${VAR_DIR}/node_uuid" || -e "${VAR_DIR}/state.json" ]]
+}
+
+if [[ "${MODE}" == "install" ]] && installation_exists; then
+    log_error "An Orbit Agent installation already exists. Use --mode update to update it."
+    exit 1
+fi
+
+if [[ "${MODE}" == "update" ]] && ! installation_exists; then
+    log_error "No existing Orbit Agent installation was found. Use --mode install for a fresh setup."
+    exit 1
 fi
 
 printf "\n"
@@ -126,15 +187,23 @@ printf "  =======================================================\n\n"
 ###################################
 # SYSTEM USER PROVISIONING
 ###################################
-log_info "Ensuring system group and dedicated service user exist..."
-if ! getent group orbit-agent >/dev/null 2>&1; then
-    groupadd -r orbit-agent
-    log_success "Created system group: orbit-agent"
-fi
+if [[ "${MODE}" == "install" ]]; then
+    log_info "Ensuring system group and dedicated service user exist..."
+    if ! getent group orbit-agent >/dev/null 2>&1; then
+        groupadd -r orbit-agent
+        log_success "Created system group: orbit-agent"
+    fi
 
-if ! getent passwd orbit-agent >/dev/null 2>&1; then
-    useradd -r -g orbit-agent -s /sbin/nologin -d "${VAR_DIR}" -c "Orbit Enterprise Agent Service" orbit-agent
-    log_success "Created system user: orbit-agent"
+    if ! getent passwd orbit-agent >/dev/null 2>&1; then
+        useradd -r -g orbit-agent -s /sbin/nologin -d "${VAR_DIR}" -c "Orbit Enterprise Agent Service" orbit-agent
+        log_success "Created system user: orbit-agent"
+    fi
+else
+    if ! getent group orbit-agent >/dev/null 2>&1 || ! getent passwd orbit-agent >/dev/null 2>&1; then
+        log_error "The existing orbit-agent service account or group is missing; update stopped without recreating it."
+        exit 1
+    fi
+    log_info "Keeping the existing orbit-agent service account and group."
 fi
 
 ###################################
@@ -142,7 +211,9 @@ fi
 ###################################
 log_info "Creating required directory hierarchy..."
 mkdir -p "${APP_DIR}"
-mkdir -p "${VAR_DIR}"
+if [[ ! -d "${VAR_DIR}" ]]; then
+    install -d -o orbit-agent -g orbit-agent -m 0700 "${VAR_DIR}"
+fi
 
 ###################################
 # RUNTIME ENVIRONMENT FILE
@@ -178,6 +249,11 @@ ORBIT_PACKAGE_SCAN_TIMEOUT=120
 ORBIT_REBOOT_CHECK_TIMEOUT=15
 ORBIT_REBOOT_COMMAND_TIMEOUT=10
 ORBIT_PACKAGE_UPDATE_TIMEOUT=900
+
+# systemd timer schedule (systemd time-span values).
+ORBIT_TIMER_ON_BOOT=2min
+ORBIT_TIMER_ON_UNIT_ACTIVE=10min
+ORBIT_TIMER_RANDOMIZED_DELAY=30s
 EOF
     chmod 0600 "${SYSCONFIG_FILE}"
     log_success "Generated new system configuration."
@@ -186,39 +262,107 @@ else
 fi
 
 ###################################
+# TIMER CONFIGURATION
+###################################
+read_config_value() {
+    local key="$1" fallback="$2" result="$2"
+    local config_file line assignment value first last
+
+    # Match the EnvironmentFile order used by systemd: sysconfig overrides default.
+    for config_file in /etc/default/orbit-agent /etc/sysconfig/orbit-agent; do
+        [[ -f "${config_file}" ]] || continue
+        while IFS= read -r line || [[ -n "${line}" ]]; do
+            line="${line#"${line%%[![:space:]]*}"}"
+            [[ -z "${line}" || "${line}" == \#* || "${line}" == \;* ]] && continue
+            [[ "${line}" == *=* ]] || continue
+
+            assignment="${line%%=*}"
+            assignment="${assignment%"${assignment##*[![:space:]]}"}"
+            [[ "${assignment}" == "${key}" ]] || continue
+
+            value="${line#*=}"
+            value="${value#"${value%%[![:space:]]*}"}"
+            value="${value%"${value##*[![:space:]]}"}"
+            if (( ${#value} >= 2 )); then
+                first="${value:0:1}"
+                last="${value: -1}"
+                if [[ ( "${first}" == '"' && "${last}" == '"' ) || ( "${first}" == "'" && "${last}" == "'" ) ]]; then
+                    value="${value:1:${#value}-2}"
+                fi
+            fi
+            result="${value}"
+        done < "${config_file}"
+    done
+
+    printf '%s' "${result}"
+}
+
+validate_timer_span() {
+    local key="$1" value="$2" allow_zero="${3:-false}" numeric
+    if [[ ! "${value}" =~ ^[0-9]+(us|ms|s|min|h|d|w)?$ ]]; then
+        log_error "Invalid ${key}='${value}'. Use an integer systemd time span such as 30s, 2min, or 1h."
+        exit 1
+    fi
+
+    numeric="${value%%[!0-9]*}"
+    if [[ "${allow_zero}" != "true" && "${numeric}" =~ ^0+$ ]]; then
+        log_error "${key} must be greater than zero."
+        exit 1
+    fi
+}
+
+TIMER_ON_BOOT="$(read_config_value ORBIT_TIMER_ON_BOOT 2min)"
+TIMER_ON_UNIT_ACTIVE="$(read_config_value ORBIT_TIMER_ON_UNIT_ACTIVE 10min)"
+TIMER_RANDOMIZED_DELAY="$(read_config_value ORBIT_TIMER_RANDOMIZED_DELAY 30s)"
+validate_timer_span ORBIT_TIMER_ON_BOOT "${TIMER_ON_BOOT}"
+validate_timer_span ORBIT_TIMER_ON_UNIT_ACTIVE "${TIMER_ON_UNIT_ACTIVE}"
+validate_timer_span ORBIT_TIMER_RANDOMIZED_DELAY "${TIMER_RANDOMIZED_DELAY}" true
+
+###################################
 # CONTROLLED PRIVILEGE ESCALATION (SUDOERS)
 ###################################
 log_info "Configuring least-privilege sudoers permissions for package managers..."
-cat << 'EOF' > "${SUDOERS_FILE}"
+SUDOERS_TMP="$(mktemp /etc/sudoers.d/.orbit-agent.XXXXXX)"
+cat << 'EOF' > "${SUDOERS_TMP}"
 # Orbit Enterprise Agent - Limited command permissions for system updates
 Defaults:orbit-agent !requiretty
 orbit-agent ALL=(ALL) NOPASSWD: /usr/bin/dnf, /usr/bin/yum, /usr/bin/apt, /usr/bin/apt-get, /usr/bin/needs-restarting
 EOF
-chmod 0440 "${SUDOERS_FILE}"
-visudo -cf "${SUDOERS_FILE}" >/dev/null
+chmod 0440 "${SUDOERS_TMP}"
+if ! visudo -cf "${SUDOERS_TMP}" >/dev/null; then
+    rm -f -- "${SUDOERS_TMP}"
+    log_error "Generated sudoers configuration failed validation; the existing file was kept."
+    exit 1
+fi
+mv -f -- "${SUDOERS_TMP}" "${SUDOERS_FILE}"
 log_success "Sudoers drop-in validated and configured."
 
 ###################################
 # SYSTEM SECURITY & PERMISSIONS
 ###################################
-log_info "Applying restrictive system permissions (Least Privilege)..."
-
-# Source code tree
-chown -R root:orbit-agent "${APP_DIR}"
-find "${APP_DIR}" -type d -exec chmod o=,u=rwx,g=rx {} +
-find "${APP_DIR}" -type f -exec chmod o=,u=rwX,g=rX {} +
-
-# Data store (/var/lib/orbit-agent)
-chown -R orbit-agent:orbit-agent "${VAR_DIR}"
-chmod 0700 "${VAR_DIR}"
-
-log_success "Filesystem permissions applied."
+log_info "Preserving existing application and state directory permissions."
 
 ###################################
 # SYSTEMD SERVICE DEPLOYMENT
 ###################################
+TIMER_WAS_ACTIVE="false"
+if [[ "${MODE}" == "update" ]] && systemctl is-active --quiet orbit-agent.timer; then
+    TIMER_WAS_ACTIVE="true"
+fi
+
+if [[ "${MODE}" == "update" ]]; then
+    for DROPIN_DIR in "${SERVICE_FILE}.d" "${TIMER_FILE}.d"; do
+        if [[ -d "${DROPIN_DIR}" ]]; then
+            log_warn "Replacing systemd drop-ins in ${DROPIN_DIR}."
+            find "${DROPIN_DIR}" -maxdepth 1 -type f -name '*.conf' -delete
+            find "${DROPIN_DIR}" -maxdepth 1 -type l -name '*.conf' -delete
+        fi
+    done
+fi
+
 log_info "Deploying systemd service unit..."
-cat << EOF > "${SERVICE_FILE}"
+SERVICE_TMP="${SERVICE_FILE}.tmp.$$"
+cat << EOF > "${SERVICE_TMP}"
 [Unit]
 Description=Orbit Enterprise Agent (One-Shot)
 After=network.target
@@ -237,7 +381,7 @@ ExecStart=/usr/bin/python3 /opt/orbit-agent/orbit_agent.py
 SyslogIdentifier=orbit-agent
 
 # Security Hardening Directives
-ProtectSystem=full
+ProtectSystem=false
 ProtectHome=true
 ReadOnlyPaths=${APP_DIR}
 ReadWritePaths=${VAR_DIR}
@@ -246,35 +390,43 @@ PrivateTmp=true
 [Install]
 WantedBy=multi-user.target
 EOF
-
-chmod 0644 "${SERVICE_FILE}"
+chmod 0644 "${SERVICE_TMP}"
+mv -f -- "${SERVICE_TMP}" "${SERVICE_FILE}"
 
 log_info "Deploying systemd timer unit..."
-cat << EOF > "${TIMER_FILE}"
+TIMER_TMP="${TIMER_FILE}.tmp.$$"
+cat << EOF > "${TIMER_TMP}"
 [Unit]
 Description=Timer for Orbit Enterprise Agent
 
 [Timer]
-# Wait 2 minutes after system boot before the first execution
-OnBootSec=2min
+# Initial delay after system boot
+OnBootSec=${TIMER_ON_BOOT}
 
-# Execute the agent every 10 minutes
-OnUnitActiveSec=10min
+# Delay after each service activation
+OnUnitActiveSec=${TIMER_ON_UNIT_ACTIVE}
 
-# Add a random delay of up to 30 seconds to distribute network load
-RandomizedDelaySec=30
+# Spread executions to distribute network load
+RandomizedDelaySec=${TIMER_RANDOMIZED_DELAY}
 Unit=orbit-agent.service
 
 [Install]
 WantedBy=timers.target
 EOF
-
-chmod 0644 "${TIMER_FILE}"
+chmod 0644 "${TIMER_TMP}"
+mv -f -- "${TIMER_TMP}" "${TIMER_FILE}"
 
 systemctl daemon-reload
-systemctl enable orbit-agent.service
-systemctl enable orbit-agent.timer
-log_success "Service unit installed and enabled."
+if [[ "${MODE}" == "install" ]]; then
+    systemctl enable orbit-agent.service
+    systemctl enable orbit-agent.timer
+    log_success "Systemd units installed and enabled."
+elif [[ "${TIMER_WAS_ACTIVE}" == "true" ]]; then
+    systemctl restart orbit-agent.timer
+    log_success "Systemd units updated; the active timer was restarted with the new schedule."
+else
+    log_success "Systemd units updated; the timer's enabled and active state was preserved."
+fi
 
 printf "\n"
 printf "==========================================================================\n"

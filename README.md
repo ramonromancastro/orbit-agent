@@ -60,6 +60,12 @@ curl -sSL https://raw.githubusercontent.com/ramonromancastro/orbit-agent/main/ge
   --token YOUR_ORBIT_API_TOKEN
 ```
 
+For an existing installation, run the bootstrap in update mode. It downloads the selected release and updates the managed agent files and systemd configuration:
+
+```bash
+curl -sSL https://raw.githubusercontent.com/ramonromancastro/orbit-agent/main/get_orbit_agent.sh | sudo bash -s -- --mode update
+```
+
 ### Option B: Manual Git Clone
 
 To audit the code and deploy manually on a host:
@@ -76,12 +82,16 @@ sudo chmod +x install.sh
 sudo ./install.sh --server https://orbit.company.local --token YOUR_ORBIT_API_TOKEN
 ```
 
+Run `sudo ./install.sh --mode update` after placing a new release in `/opt/orbit-agent` to update an existing installation. The installer refuses to run install mode over an existing installation, or update mode on a fresh host.
+
 The `install.sh` provisioner executes the following actions:
 
 1. Creates the unprivileged system user/group `orbit-agent`.
 2. Creates `/opt/orbit-agent`, `/var/lib/orbit-agent`, and `/var/log/orbit-agent`.
 3. Prepares the Python virtual environment and installs local requirements.
-4. Deploys, enables, and starts the `orbit-agent.service` and `orbit-agent.timer` systemd unit.
+4. Deploys and enables the `orbit-agent.service` and `orbit-agent.timer` systemd units.
+
+Update mode preserves the service configuration file, node state, existing service account, and ownership and permissions of the application and state directories. It replaces `/etc/sudoers.d/orbit-agent`, the systemd service and timer units, and their `.conf` drop-ins with the release defaults. It does not enable a disabled timer or start the agent service. If the timer was active, it is restarted so the updated schedule takes effect.
 
 ## ⚙️ Configuration Reference
 
@@ -102,6 +112,11 @@ The agent daemon reads low-level network, authentication, and TLS parameters dir
 | `ORBIT_REBOOT_CHECK_TIMEOUT` | Seconds | `15` | Maximum duration of the `needs-restarting` reboot check. |
 | `ORBIT_REBOOT_COMMAND_TIMEOUT` | Seconds | `10` | Maximum duration of the shutdown command used to schedule a reboot. |
 | `ORBIT_PACKAGE_UPDATE_TIMEOUT` | Seconds | `900` | Maximum duration of package downloads and installation tasks (15 minutes). |
+| `ORBIT_TIMER_ON_BOOT` | systemd time span | `2min` | Delay after boot before the first timer activation. |
+| `ORBIT_TIMER_ON_UNIT_ACTIVE` | systemd time span | `10min` | Delay after each service activation before the next timer activation. |
+| `ORBIT_TIMER_RANDOMIZED_DELAY` | systemd time span | `30s` | Random delay added to timer activations to spread load. Set to `0` to disable. |
+
+Timer values accept one integer time span, for example `45s`, `5min`, or `2h`. The installer reads these values from the configuration file and writes them into `orbit-agent.timer`. After changing them, run `sudo /opt/orbit-agent/install.sh --mode update`; this reloads systemd and restarts the timer only if it was active. Timer directives cannot expand variables from `EnvironmentFile` directly, so the installer renders the configured values into the unit file.
 
 Timeout values must be positive finite numbers, expressed in seconds; decimal values are supported. For a one-time override, pass the matching option directly to the agent executable. CLI values take precedence over service environment variables, which take precedence over the built-in defaults.
 
