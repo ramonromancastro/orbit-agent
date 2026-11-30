@@ -231,7 +231,7 @@ StandardError=syslog
 SyslogIdentifier=orbit-agent
 
 # Security Hardening Directives
-ProtectSystem=full
+ProtectSystem=false
 ProtectHome=true
 ReadOnlyPaths=${APP_DIR}
 ReadWritePaths=${VAR_DIR}
