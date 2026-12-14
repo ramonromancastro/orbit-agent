@@ -326,7 +326,7 @@ SUDOERS_TMP="$(mktemp /etc/sudoers.d/.orbit-agent.XXXXXX)"
 cat << 'EOF' > "${SUDOERS_TMP}"
 # Orbit Enterprise Agent - Limited command permissions for system updates
 Defaults:orbit-agent !requiretty
-orbit-agent ALL=(ALL) NOPASSWD: /usr/bin/dnf, /usr/bin/yum, /usr/bin/apt, /usr/bin/apt-get, /usr/bin/needs-restarting
+orbit-agent ALL=(ALL) NOPASSWD: /usr/bin/dnf, /usr/bin/yum, /usr/bin/apt, /usr/bin/apt-get, /usr/bin/needs-restarting, /usr/sbin/shutdown
 EOF
 chmod 0440 "${SUDOERS_TMP}"
 if ! visudo -cf "${SUDOERS_TMP}" >/dev/null; then
