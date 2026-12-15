@@ -491,7 +491,7 @@ def execute_task(task: Dict[str, Any]) -> Tuple[str, str]:
     if action == "reboot":
         try:
             res = subprocess.run(
-                ["sudo", "-n", "/usr/bin/shutdown", "-r", "+1", "Orbit Enterprise: Reboot requested by administrator"],
+                ["sudo", "-n", "/usr/sbin/shutdown", "-r", "+1", "Orbit Enterprise: Reboot requested by administrator"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 universal_newlines=True,
