@@ -111,7 +111,9 @@ The agent daemon reads low-level network, authentication, and TLS parameters dir
 | `ORBIT_PACKAGE_SCAN_TIMEOUT` | Seconds | `120` | Maximum duration of package scan operations across distributions, including update discovery and repository refresh. |
 | `ORBIT_REBOOT_CHECK_TIMEOUT` | Seconds | `15` | Maximum duration of the `needs-restarting` reboot check. |
 | `ORBIT_REBOOT_COMMAND_TIMEOUT` | Seconds | `10` | Maximum duration of the shutdown command used to schedule a reboot. |
-| `ORBIT_PACKAGE_UPDATE_TIMEOUT` | Seconds | `900` | Maximum duration of package downloads and installation tasks (15 minutes). |
+| `ORBIT_PACKAGE_UPDATE_TIMEOUT` | Seconds | `900` | Soft threshold for reporting a slow update. |
+| `ORBIT_UPDATE_POLL_INTERVAL` | Seconds | `30` | Update progress reporting interval. |
+| `ORBIT_UPDATE_ALERT_AFTER` | Seconds | `3600` | Alert threshold for duration or prolonged silence. |
 | `ORBIT_TIMER_ON_BOOT` | systemd time span | `2min` | Delay after boot before the first timer activation. |
 | `ORBIT_TIMER_ON_UNIT_ACTIVE` | systemd time span | `10min` | Delay after each service activation before the next timer activation. |
 | `ORBIT_TIMER_RANDOMIZED_DELAY` | systemd time span | `30s` | Random delay added to timer activations to spread load. Set to `0` to disable. |
@@ -124,7 +126,7 @@ Timeout values must be positive finite numbers, expressed in seconds; decimal va
 sudo /usr/bin/python3 /opt/orbit-agent/orbit_agent.py --http-timeout 30 --package-update-timeout 1800
 ```
 
-The corresponding CLI options are `--http-timeout`, `--ip-probe-timeout`, `--package-scan-timeout`, `--reboot-check-timeout`, `--reboot-command-timeout`, and `--package-update-timeout`. The package scan timeout is shared by all supported distributions and package managers. If a timeout is omitted from both the command line and service config, the default in the table is used. Invalid timeout values in the service config are logged and fall back to that default.
+The corresponding CLI options are `--http-timeout`, `--ip-probe-timeout`, `--package-scan-timeout`, `--reboot-check-timeout`, `--reboot-command-timeout`, `--package-update-timeout`, `--update-poll-interval`, and `--update-alert-after`. Invalid environment values fall back to defaults.
 
 ## 🛠️ Service Management
 
@@ -139,6 +141,26 @@ sudo systemctl list-timers orbit-agent.timer
 # Inspect runtime activity logs
 sudo journalctl -u orbit-agent.service -f
 ```
+
+## Task confirmation and recovery
+
+The server retains due tasks until it saves their results. The agent records each task in `/var/lib/orbit-agent/task_journal.json` before execution and retries an unacknowledged result on its next run. A local lock prevents overlapping agent runs on the same host.
+
+If the agent stops during execution, the outcome may be unknown. On restart it reports the task as failed with a request for manual review and does not execute it again. Inspect the host before scheduling a replacement. This mechanism assumes a persistent local journal and a unique node identity.
+
+Update both the server and agents before resuming task scheduling. Older agents lack the local journal and cannot provide the same duplicate protection.
+
+## Update timeout protection
+
+Before starting an update, the agent creates `/var/lib/orbit-agent/update_block.json`. The update runs without a termination deadline, with output in `/var/lib/orbit-agent/update_output.log`. Progress is sent to the server periodically. The guard blocks subsequent tasks, including reboots, until the command exits successfully and package consistency checks pass. An alert does not terminate the process.
+
+If the agent restarts while the recorded process is still alive, it waits for that process. When the original exit status is unavailable, the agent attempts recovery using the pre-update plan, a unique transaction marker, package history, installed versions and consistency checks. Only matching evidence permits automatic unblocking.
+
+APT and DNF plans are captured before execution when their output can be parsed unambiguously. Missing plans, unsupported history formats, inaccessible logs, unexpected changes and verification failures leave the guard in place for manual review. YUM without DNF does not support automatic recovery. Recovery never repairs packages automatically.
+
+The server displays `recovering`, `recovered` or `recovery_required` while recovery is reported. HTTP failures do not interrupt the update. Stopping the systemd service or shutting down the host can still interrupt it.
+
+An administrator must inspect active package-manager processes and verify the package database and installation state before removing the block file as root. Complete any necessary recovery first. Review or cancel queued tasks, especially reboots, before unblocking the agent. The next agent run can execute those tasks immediately.
 
 ## 🔒 Security Model
 

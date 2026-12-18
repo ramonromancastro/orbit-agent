@@ -6,10 +6,13 @@ Compatible with standard Python 3.6+ (No external dependencies).
 """
 
 import argparse
+import fcntl
 import hashlib
 import json
 import math
 import os
+import re
+import shlex
 import shutil
 import socket
 import ssl
@@ -30,6 +33,9 @@ APP_VERSION = VERSION_FILE.read_text().strip() if VERSION_FILE.exists() else "1.
 VAR_DIR = Path("/var/lib/orbit-agent")
 UUID_FILE = VAR_DIR / "node_uuid"
 STATE_FILE = VAR_DIR / "state.json"
+JOURNAL_FILE = VAR_DIR / "task_journal.json"
+UPDATE_BLOCK_FILE = VAR_DIR / "update_block.json"
+UPDATE_LOG_FILE = VAR_DIR / "update_output.log"
 
 # --- TIMEOUT CONFIGURATION ---
 # Each timeout can be overridden with its CLI option or service environment variable.
@@ -41,6 +47,8 @@ TIMEOUT_SETTINGS: Dict[str, Tuple[str, str, float]] = {
     "reboot_check": ("--reboot-check-timeout", "ORBIT_REBOOT_CHECK_TIMEOUT", 15),
     "reboot_command": ("--reboot-command-timeout", "ORBIT_REBOOT_COMMAND_TIMEOUT", 10),
     "package_update": ("--package-update-timeout", "ORBIT_PACKAGE_UPDATE_TIMEOUT", 900),
+    "update_poll": ("--update-poll-interval", "ORBIT_UPDATE_POLL_INTERVAL", 30),
+    "update_alert": ("--update-alert-after", "ORBIT_UPDATE_ALERT_AFTER", 3600),
 }
 
 
@@ -69,9 +77,9 @@ def parse_arguments() -> argparse.Namespace:
             dest=name,
             type=positive_timeout,
             metavar="SECONDS",
-            help=f"Timeout in seconds (environment: {env_name}; default: {default:g})",
+            help=f"Seconds (environment: {env_name}; default: {default:g})",
         )
-    return parser.parse_args()
+    return parser.parse_args(None if __name__ == "__main__" else [])
 
 
 args = parse_arguments()
@@ -173,7 +181,7 @@ def get_or_create_uuid() -> str:
     return new_uuid
 
 
-NODE_UUID: str = get_or_create_uuid()
+NODE_UUID: str = ""
 
 
 # --- ROBUST HTTP/HTTPS COMMUNICATION ---
@@ -475,10 +483,10 @@ def check_needs_reboot() -> bool:
 
 
 # --- TASK EXECUTION ENGINE (INJECTION-SAFE) ---
-def execute_task(task: Dict[str, Any]) -> Tuple[str, str]:
+def execute_task(task: Dict[str, Any]) -> Tuple[str, str, str]:
     """
     Ejecuta una tarea asignada de forma segura.
-    Retorna una tupla: (action_name, status)
+    Retorna la acción, el estado y la salida sin enviar el resultado.
     """
     task_id = task.get("task_id")
     action = task.get("action", "")
@@ -521,22 +529,7 @@ def execute_task(task: Dict[str, Any]) -> Tuple[str, str]:
             cmd = ["sudo", "-n", "/usr/bin/apt-get", "install", "--only-upgrade", "-y"] + safe_pkgs
 
         if cmd and safe_pkgs:
-            try:
-                # Timeout generoso para descargas e instalaciones masivas
-                proc = subprocess.run(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    universal_newlines=True,
-                    env=clean_env,
-                    timeout=TIMEOUTS["package_update"]
-                )
-                log_output = proc.stdout
-                status = "success" if proc.returncode == 0 else "failed"
-            except subprocess.TimeoutExpired:
-                log_output = f"Execution timed out after {TIMEOUTS['package_update']:g} seconds."
-            except Exception as e:
-                log_output = f"Exception during update execution: {e}"
+            status, log_output = supervise_update(task_id, cmd, clean_env, safe_pkgs)
         else:
             log_output = "No valid packages or supported package manager found."
     else:
@@ -544,18 +537,486 @@ def execute_task(task: Dict[str, Any]) -> Tuple[str, str]:
 
     final_message = log_output[-200:].replace('\n', ' ') if log_output else "No output produced."
 
-    # 1. Enviar salida a la API
-    payload = {"task_id": task_id, "status": status, "log": log_output}
     print(f"[*] Task {task_id} completed with status: {status}")
-    api_request(f"/api/v1/agent/{NODE_UUID}/results", method="POST", payload=payload)
-
-    # 2. Persistir localmente
     save_last_state(status, final_message)
-    return action, status
+    return action, status, log_output
+
+
+def process_identity(pid: int) -> Optional[Dict[str, Any]]:
+    """Identify a Linux process across PID reuse and system reboots."""
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+        fields = stat.rsplit(")", 1)[1].split()
+        if fields[0] == "Z":
+            return None
+        return {"pid": pid, "start_ticks": fields[19],
+                "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def package_processes_active() -> bool:
+    names = {"apt", "apt-get", "dpkg", "dpkg-deb", "dnf", "dnf5", "yum", "rpm", "rpmq"}
+    try:
+        for item in Path("/proc").iterdir():
+            if item.name.isdigit():
+                try:
+                    if (item / "comm").read_text().strip() in names:
+                        return True
+                except FileNotFoundError:
+                    continue
+                except PermissionError:
+                    return True
+    except OSError:
+        return True
+    return False
+
+
+def kernel_lock_present(path: str) -> bool:
+    """Check kernel POSIX locks when a package lock file is root-readable only."""
+    try:
+        info = os.stat(path)
+        target = (os.major(info.st_dev), os.minor(info.st_dev), info.st_ino)
+        for line in Path("/proc/locks").read_text().splitlines():
+            for field in line.split():
+                parts = field.split(":")
+                if len(parts) == 3:
+                    try:
+                        key = (int(parts[0], 16), int(parts[1], 16), int(parts[2], 10))
+                    except ValueError:
+                        continue
+                    if key == target:
+                        return True
+        return False
+    except OSError:
+        return True
+
+
+def verify_package_state(manager: str) -> Tuple[bool, str]:
+    """Perform read-only checks after the update process has exited."""
+    if package_processes_active():
+        return False, "Package manager processes are still active."
+    if manager == "apt-get":
+        for name in ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock"):
+            try:
+                with open(name, "rb") as lock:
+                    fcntl.lockf(lock.fileno(), fcntl.LOCK_SH | fcntl.LOCK_NB)
+                    fcntl.lockf(lock.fileno(), fcntl.LOCK_UN)
+            except FileNotFoundError:
+                continue
+            except PermissionError:
+                if kernel_lock_present(name):
+                    return False, f"Package lock is active or cannot be checked: {name}"
+            except OSError as exc:
+                return False, f"Cannot verify package lock {name}: {exc}"
+    commands = ([["/usr/bin/dpkg", "--audit"], ["/usr/bin/apt-get", "-s", "check"]]
+                if manager == "apt-get" else [["sudo", "-n", f"/usr/bin/{manager}", "check", "-q"]])
+    for command in commands:
+        try:
+            result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    universal_newlines=True, env=get_clean_env(),
+                                    timeout=TIMEOUTS["package_scan"])
+            if result.returncode != 0 or (command[-1] == "--audit" and result.stdout.strip()):
+                return False, f"{command[-1]} check reported a problem: {result.stdout[-2000:]}"
+        except Exception as exc:
+            return False, f"Package verification failed: {exc}"
+    if package_processes_active():
+        return False, "A package manager became active during verification."
+    return True, "Package consistency checks passed."
+
+
+def evidence_command(command: List[str]) -> str:
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            universal_newlines=True, env=get_clean_env(),
+                            timeout=TIMEOUTS["package_scan"])
+    if result.returncode:
+        raise ValueError(f"{command[0]} returned {result.returncode}: {result.stderr[-500:]}")
+    return result.stdout
+
+
+def package_snapshot(manager: str) -> Dict[str, List[str]]:
+    if manager == "apt-get":
+        fmt = "${Package}\t${Architecture}\t${Version}\t${db:Status-Status}\n"
+        output = evidence_command(["/usr/bin/dpkg-query", "-W", "-f=" + fmt])
+    else:
+        fmt = "%{NAME}\t%{ARCH}\t%{EPOCH}:%{VERSION}-%{RELEASE}\n"
+        output = evidence_command(["/usr/bin/rpm", "-qa", "--qf", fmt])
+    packages: Dict[str, List[str]] = {}
+    for line in output.splitlines():
+        fields = line.split("\t")
+        if manager == "apt-get":
+            if len(fields) != 4:
+                raise ValueError("Invalid dpkg inventory")
+            name, arch, version, status = fields
+            if status != "installed":
+                continue
+            key = name + ":" + arch
+        else:
+            if len(fields) != 3:
+                raise ValueError("Invalid RPM inventory")
+            name, arch, version = fields
+            key = name + "." + arch
+            version = version.replace("(none):", "0:")
+        packages.setdefault(key, []).append(version)
+    if not packages:
+        raise ValueError("Empty package inventory")
+    return {key: sorted(set(versions)) for key, versions in packages.items()}
+
+
+def dnf_transaction_plan(packages: List[str]) -> Optional[Dict[str, str]]:
+    # --assumeno resolves the transaction and declines it. DNF normally exits
+    # nonzero after the refusal; require a complete, internally consistent table.
+    result = subprocess.run(["sudo", "-n", "/usr/bin/dnf", "--assumeno", "update"] + packages,
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                            env=get_clean_env(), timeout=TIMEOUTS["package_scan"])
+    if result.returncode not in (0, 1) or "Transaction Summary" not in result.stdout:
+        return None
+    table, summary = result.stdout.split("Transaction Summary", 1)
+    targets, section = {}, None
+    for line in table.splitlines():
+        stripped = line.strip()
+        if stripped.endswith(":"):
+            section = stripped[:-1]
+            if section not in ("Upgrading", "Installing", "Installing dependencies", "Installing weak dependencies"):
+                return None
+            continue
+        if not section or not stripped or set(stripped) == {"="}:
+            continue
+        fields = stripped.split()
+        if len(fields) < 5:
+            return None
+        name, arch, version = fields[:3]
+        if not re.match(r"^[A-Za-z0-9_+.-]+$", name) or not re.match(r"^[A-Za-z0-9_]+$", arch):
+            return None
+        key = name + "." + arch
+        if key in targets:
+            return None
+        targets[key] = version if ":" in version else "0:" + version
+    counts = re.findall(r"^\s*(Install|Upgrade)\s+(\d+)\s+Packages?\s*$", summary, re.MULTILINE)
+    if not counts or sum(int(count) for _, count in counts) != len(targets):
+        return None
+    if re.search(r"^\s*(Remove|Downgrade|Reinstall|Obsolete)\s+\d+\s+Packages?", summary, re.MULTILINE):
+        return None
+    return targets
+
+
+def prepare_recovery_plan(manager: str, packages: List[str]) -> Optional[Dict[str, Any]]:
+    """Capture a conservative plan. Unsupported or ambiguous plans cannot auto-recover."""
+    try:
+        if manager not in ("apt-get", "dnf"):
+            return None
+        before = package_snapshot(manager)
+        targets: Dict[str, str] = {}
+        if manager == "apt-get":
+            output = evidence_command(["sudo", "-n", "/usr/bin/apt-get", "-s", "install",
+                                       "--only-upgrade", "-y"] + packages)
+            for line in output.splitlines():
+                if line.startswith(("Remv ", "Purg ")):
+                    return None
+                if line.startswith("Inst "):
+                    match = re.match(r"^Inst (\S+)(?: \[([^\]]+)\])? \((\S+).*\[([\w-]+)\]\)$", line)
+                    if not match:
+                        return None
+                    name, old, version, arch = match.groups()
+                    key = name if ":" in name else name + ":" + arch
+                    if (before.get(key, []) != ([old] if old else []) or key in targets):
+                        return None
+                    targets[key] = version
+            requested = {p.split(":", 1)[0] for p in packages}
+            found = {key.split(":", 1)[0] for key in targets}
+        else:
+            targets = dnf_transaction_plan(packages)
+            if not targets:
+                return None
+            requested = set(packages)
+            found = {key.rsplit(".", 1)[0] for key in targets}
+        if not targets or not requested.issubset(found):
+            return None
+        plan = {"targets": targets, "before": {key: before.get(key, []) for key in targets}}
+        if manager == "dnf":
+            # RPM history also needs to account for dependency changes.
+            plan["inventory_before"] = before
+        return plan
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"[WARN] Automatic recovery plan unavailable: {exc}", file=sys.stderr)
+        return None
+
+
+def apt_history_changes(marker: str) -> Optional[Dict[str, str]]:
+    history = Path("/var/log/apt/history.log").read_text(encoding="utf-8")
+    matches = []
+    for entry in re.split(r"\n\s*\n", history):
+        fields = {}
+        for line in entry.splitlines():
+            if ": " in line:
+                key, value = line.split(": ", 1)
+                fields[key] = value
+        if "Commandline" not in fields:
+            continue
+        args = shlex.split(fields["Commandline"])
+        if "Orbit::Task-ID=" + marker not in args:
+            continue
+        if not fields.get("End-Date") or any(key in fields for key in ("Error", "Remove", "Purge", "Downgrade", "Reinstall")):
+            return None
+        changes = {}
+        for action in ("Upgrade", "Install"):
+            if action not in fields:
+                continue
+            matches_in_line = list(re.finditer(r"([^\s,]+) \(([^)]*)\)", fields[action]))
+            if not matches_in_line:
+                return None
+            for match in matches_in_line:
+                name, versions = match.groups()
+                parts = versions.split(", ")
+                if name in changes or (action == "Upgrade" and len(parts) != 2):
+                    return None
+                changes[name] = parts[1] if action == "Upgrade" else parts[0]
+        matches.append(changes)
+    return matches[0] if len(matches) == 1 else None
+
+
+def rpm_nevra(key: str, version: str) -> str:
+    name, arch = key.rsplit(".", 1)
+    return name + "-" + version.split(":", 1)[-1] + "." + arch
+
+
+def dnf_history_changes(marker: str) -> Optional[Tuple[Set[str], Set[str]]]:
+    listing = evidence_command(["sudo", "-n", "/usr/bin/dnf", "history", "list"])
+    ids = re.findall(r"^\s*(\d+)\s*\|", listing, re.MULTILINE)[:20]
+    matches = []
+    for transaction_id in ids:
+        info = evidence_command(["sudo", "-n", "/usr/bin/dnf", "history", "info", transaction_id])
+        if not re.search(r"^\s*Comment\s*:\s*" + re.escape(marker) + r"\s*$", info, re.MULTILINE):
+            continue
+        if not re.search(r"^\s*Return-Code\s*:\s*Success\s*$", info, re.MULTILINE):
+            return None
+        section = re.search(r"Packages Altered:\s*\n((?:[ \t]+[^\n]+\n?)+)", info)
+        if not section:
+            return None
+        added, removed = set(), set()
+        for line in section.group(1).splitlines():
+            fields = line.split()
+            if len(fields) < 2:
+                return None
+            action, package = fields[:2]
+            # DNF may include an epoch in the displayed NEVRA.
+            package = re.sub(r"-(\d+):", "-", package, count=1)
+            if action in ("Upgrade", "Install"):
+                added.add(package)
+            elif action == "Upgraded":
+                removed.add(package)
+            else:
+                return None
+        matches.append((added, removed))
+    return matches[0] if len(matches) == 1 else None
+
+
+def verify_recovered_update(guard: Dict[str, Any]) -> Tuple[bool, str]:
+    """Require a tagged successful transaction, matching versions and a clean package state."""
+    plan, marker, manager = guard.get("plan"), guard.get("marker"), guard.get("manager")
+    if not plan or not marker or manager not in ("apt-get", "dnf"):
+        return False, "No supported pre-update evidence was recorded."
+    try:
+        ok, detail = verify_package_state(manager)
+        if not ok:
+            return False, detail
+        current = package_snapshot(manager)
+        targets = plan["targets"]
+        if any(version not in current.get(key, []) for key, version in targets.items()):
+            return False, "Some target versions are missing."
+        if manager == "apt-get":
+            changes = apt_history_changes(marker)
+            if changes != targets:
+                return False, "APT history does not exactly match the recorded plan."
+        else:
+            changes = dnf_history_changes(marker)
+            if changes is None:
+                return False, "No successful matching DNF transaction."
+            added, removed = changes
+            before = plan["inventory_before"]
+            actual_added, actual_removed = set(), set()
+            for key in set(before) | set(current):
+                old, new = set(before.get(key, [])), set(current.get(key, []))
+                actual_added.update(rpm_nevra(key, v) for v in new - old)
+                actual_removed.update(rpm_nevra(key, v) for v in old - new)
+            expected_added = {rpm_nevra(key, version) for key, version in targets.items()}
+            if (not actual_added or actual_added != added or actual_removed != removed
+                    or not expected_added.issubset(added)):
+                return False, "RPM inventory changes do not match the transaction."
+        if package_processes_active():
+            return False, "A package manager became active during recovery."
+        return True, "Recovered using matching transaction history, installed versions and consistency checks."
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        return False, f"Recovery evidence unavailable: {exc}"
+
+
+def update_log_tail() -> str:
+    try:
+        with open(str(UPDATE_LOG_FILE), "rb") as handle:
+            handle.seek(0, os.SEEK_END)
+            handle.seek(max(0, handle.tell() - 65536))
+            return handle.read().decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def report_update_progress(task_id: str, started: float, last_output: float, elapsed_seconds: Optional[float] = None) -> None:
+    elapsed = max(0, int(time.time() - started if elapsed_seconds is None else elapsed_seconds))
+    silent = max(0, int(time.time() - last_output))
+    state = ("stalled" if silent >= TIMEOUTS["update_alert"] else
+             "slow" if elapsed >= TIMEOUTS["package_update"] else "running")
+    api_request(f"/api/v1/agent/{NODE_UUID}/progress", method="POST", payload={
+        "task_id": task_id, "status": state, "elapsed_seconds": elapsed,
+        "last_output_seconds_ago": silent, "alert": elapsed >= TIMEOUTS["update_alert"]
+    })
+
+
+def supervise_update(task_id: str, cmd: List[str], env: Dict[str, str],
+                     packages: Optional[List[str]] = None) -> Tuple[str, str]:
+    """Observe the update without imposing a termination deadline."""
+    manager = Path(cmd[2]).name
+    started = time.time()
+    monotonic_start = time.monotonic()
+    guard = {"task_id": task_id, "phase": "starting", "started": started, "manager": manager}
+    plan = prepare_recovery_plan(manager, packages) if packages else None
+    if plan:
+        marker = "orbit-" + uuid.uuid4().hex
+        guard.update({"plan": plan, "marker": marker})
+        option = ["-o", "Orbit::Task-ID=" + marker] if manager == "apt-get" else ["--comment=" + marker]
+        cmd = cmd[:3] + option + cmd[3:]
+    write_journal(guard, UPDATE_BLOCK_FILE)
+    with open(str(UPDATE_LOG_FILE), "wb") as output:
+        os.chmod(str(UPDATE_LOG_FILE), 0o600)
+        proc = subprocess.Popen(cmd, stdout=output, stderr=subprocess.STDOUT, env=env, start_new_session=True)
+        identity = process_identity(proc.pid)
+        guard.update({"phase": "running", "identity": identity})
+        write_journal(guard, UPDATE_BLOCK_FILE)
+        while proc.poll() is None:
+            try:
+                last_output = UPDATE_LOG_FILE.stat().st_mtime
+            except OSError:
+                last_output = started
+            report_update_progress(task_id, started, last_output, time.monotonic() - monotonic_start)
+            time.sleep(TIMEOUTS["update_poll"])
+        code = proc.returncode
+    log = update_log_tail()
+    ok, detail = verify_package_state(manager) if code == 0 else (False, f"Update exited with code {code}.")
+    status = "success" if ok else "failed"
+    log = (log + "\n" + detail).strip()
+    guard.update({"phase": "verified" if ok else "failed", "status": status, "log": log})
+    write_journal(guard, UPDATE_BLOCK_FILE)
+    return status, log
+
+
+def recover_update_guard() -> None:
+    """Recover a verified result, or wait for a known live process and keep the guard."""
+    if not UPDATE_BLOCK_FILE.exists():
+        return
+    guard = json.loads(UPDATE_BLOCK_FILE.read_text(encoding="utf-8"))
+    identity = guard.get("identity")
+    if guard.get("phase") == "running" and identity:
+        while process_identity(identity["pid"]) == identity:
+            try:
+                last_output = UPDATE_LOG_FILE.stat().st_mtime
+            except OSError:
+                last_output = guard["started"]
+            report_update_progress(guard["task_id"], guard["started"], last_output)
+            time.sleep(TIMEOUTS["update_poll"])
+        guard["phase"] = "unknown"
+        write_journal(guard, UPDATE_BLOCK_FILE)
+    if guard.get("phase") in ("starting", "running", "unknown") and JOURNAL_FILE.exists():
+        journal = json.loads(JOURNAL_FILE.read_text(encoding="utf-8"))
+        if journal.get("phase") == "running" and journal.get("task_id") == guard.get("task_id"):
+            report_recovery_status(guard, "recovering")
+            ok, detail = verify_recovered_update(guard)
+            guard.update({"phase": "verified" if ok else "recovery_required",
+                          "status": "success" if ok else "failed", "log": detail})
+            write_journal(guard, UPDATE_BLOCK_FILE)
+            report_recovery_status(guard, "recovered" if ok else "recovery_required")
+        else:
+            guard["phase"] = "unknown"
+            write_journal(guard, UPDATE_BLOCK_FILE)
+    if guard.get("phase") in ("verified", "failed", "recovery_required") and JOURNAL_FILE.exists():
+        journal = json.loads(JOURNAL_FILE.read_text(encoding="utf-8"))
+        if journal.get("phase") == "running" and journal.get("task_id") == guard.get("task_id"):
+            write_journal({"phase": "completed", "result": {
+                "task_id": guard["task_id"], "status": guard["status"], "log": guard["log"]}})
+            journal = json.loads(JOURNAL_FILE.read_text(encoding="utf-8"))
+        if guard["phase"] == "verified" and journal.get("phase") == "completed" and journal.get("result", {}).get("task_id") == guard.get("task_id"):
+            UPDATE_BLOCK_FILE.unlink()
+            sync_journal_directory()
+
+
+def report_recovery_status(guard: Dict[str, Any], status: str) -> None:
+    api_request(f"/api/v1/agent/{NODE_UUID}/progress", method="POST", payload={
+        "task_id": guard["task_id"], "status": status,
+        "elapsed_seconds": max(0, int(time.time() - guard.get("started", time.time()))),
+        "last_output_seconds_ago": 0, "alert": status == "recovery_required"
+    })
+
+
+def write_journal(entry: Dict[str, Any], path: Optional[Path] = None) -> None:
+    """Persist a task transition before executing or acknowledging it."""
+    destination = path or JOURNAL_FILE
+    temporary = destination.with_suffix(".tmp")
+    with open(str(temporary), "w", encoding="utf-8") as handle:
+        os.chmod(str(temporary), 0o600)
+        json.dump(entry, handle)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(str(temporary), str(destination))
+    sync_journal_directory()
+
+
+def sync_journal_directory() -> None:
+    descriptor = os.open(str(JOURNAL_FILE.parent), os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def update_is_blocked() -> bool:
+    if UPDATE_BLOCK_FILE.exists():
+        print(f"[ERROR] Tasks blocked by {UPDATE_BLOCK_FILE}; review package manager state before clearing it.", file=sys.stderr)
+        return True
+    return False
+
+
+def deliver_journal() -> bool:
+    """Retry delivery without repeating a task whose outcome is uncertain."""
+    if not JOURNAL_FILE.exists():
+        return True
+    entry = json.loads(JOURNAL_FILE.read_text(encoding="utf-8"))
+    if entry["phase"] == "running":
+        entry = {"phase": "completed", "result": {
+            "task_id": entry["task_id"], "status": "failed",
+            "log": "Agent interrupted during execution. Outcome unknown; manual review required."
+        }}
+        write_journal(entry)
+    if entry["phase"] != "completed":
+        raise ValueError("Invalid task journal phase")
+    response = api_request(f"/api/v1/agent/{NODE_UUID}/results", method="POST", payload=entry["result"])
+    if not isinstance(response, dict) or response.get("status") != "acknowledged":
+        return False
+    JOURNAL_FILE.unlink()
+    sync_journal_directory()
+    return True
+
+
+def process_task(task: Dict[str, Any]) -> Tuple[str, str, bool]:
+    task_id = task.get("task_id")
+    if not isinstance(task_id, str) or not task_id:
+        raise ValueError("Task ID is missing")
+    write_journal({"phase": "running", "task_id": task_id})
+    action, status, log = execute_task(task)
+    write_journal({"phase": "completed", "result": {"task_id": task_id, "status": status, "log": log}})
+    recover_update_guard()
+    return action, status, deliver_journal()
 
 
 # --- POST-ACTION TELEMETRY AND REPORTING ---
-def send_node_report(reboot_in_progress: bool = False) -> None:
+def send_node_report(reboot_in_progress: bool = False) -> bool:
     """Inspects and reports current node state post-execution."""
     state = get_last_state()
 
@@ -581,36 +1042,64 @@ def send_node_report(reboot_in_progress: bool = False) -> None:
     }
 
     print("[*] Sending consolidated telemetry and state report to server...")
-    api_request(f"/api/v1/agent/{NODE_UUID}/report", method="POST", payload=report)
+    return api_request(f"/api/v1/agent/{NODE_UUID}/report", method="POST", payload=report) is not None
 
 
 # --- ENTRYPOINT ---
-def main() -> None:
+def run_agent() -> int:
     print(f"[+] Starting Orbit Agent v{APP_VERSION} (UUID: {NODE_UUID})")
     reboot_scheduled = False
 
     try:
+        recover_update_guard()
+        if not deliver_journal():
+            print("[ERROR] Pending result was not acknowledged; stopping.", file=sys.stderr)
+            return 1
+        if update_is_blocked():
+            return 1
         # 1. Obtener y procesar tareas
         response = api_request(f"/api/v1/agent/{NODE_UUID}/tasks", method="GET")
-        if response and isinstance(response.get("tasks"), list):
-            tasks = response["tasks"]
-            if tasks:
-                for task in tasks:
-                    action, status = execute_task(task)
-                    # Si la última tarea fue un reboot exitoso, anotamos el estado
-                    if action == "reboot" and status == "success":
-                        reboot_scheduled = True
-            else:
-                print("[*] No pending tasks assigned to this node.")
+        if not isinstance(response, dict) or not isinstance(response.get("tasks"), list):
+            print("[ERROR] Task retrieval failed or response is invalid; stopping execution.", file=sys.stderr)
+            return 1
+        tasks = response["tasks"]
+        if tasks:
+            for task in tasks:
+                action, status, delivered = process_task(task)
+                if action == "reboot" and status == "success":
+                    reboot_scheduled = True
+                if not delivered:
+                    print("[ERROR] Result delivery failed; stopping remaining tasks.", file=sys.stderr)
+                    return 1
+                if update_is_blocked():
+                    return 1
+        else:
+            print("[*] No pending tasks assigned to this node.")
 
         # 2. Enviar reporte consolidado pasando el estado del reinicio
-        send_node_report(reboot_in_progress=reboot_scheduled)
+        if not send_node_report(reboot_in_progress=reboot_scheduled):
+            return 1
 
     except Exception as e:
         print(f"[ERROR] Unhandled exception in main execution loop: {e}", file=sys.stderr)
+        return 1
 
     print("[+] Execution finished successfully.")
+    return 0
+
+
+def main() -> int:
+    # Prevent overlapping one-shot invocations from executing the same task.
+    global NODE_UUID
+    NODE_UUID = get_or_create_uuid()
+    with open(str(VAR_DIR / "agent.lock"), "a") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("[ERROR] Another agent instance is active.", file=sys.stderr)
+            return 1
+        return run_agent()
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

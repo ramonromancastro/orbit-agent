@@ -249,6 +249,8 @@ ORBIT_PACKAGE_SCAN_TIMEOUT=120
 ORBIT_REBOOT_CHECK_TIMEOUT=15
 ORBIT_REBOOT_COMMAND_TIMEOUT=10
 ORBIT_PACKAGE_UPDATE_TIMEOUT=900
+ORBIT_UPDATE_POLL_INTERVAL=30
+ORBIT_UPDATE_ALERT_AFTER=3600
 
 # systemd timer schedule (systemd time-span values).
 ORBIT_TIMER_ON_BOOT=2min
@@ -369,6 +371,7 @@ After=network.target
 
 [Service]
 Type=oneshot
+TimeoutStartSec=infinity
 User=orbit-agent
 Group=orbit-agent
 NoNewPrivileges=no
