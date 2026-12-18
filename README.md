@@ -20,7 +20,7 @@
 
 * **Zero Inbound Ports (Outbound Only):** Polling-based architecture querying Orbit Enterprise Server via HTTPS/REST. Firewalls on target nodes do not require open ingress ports.
 * **Multi-Distribution Package Manager Support:** Native integration with `dnf`, `yum`, and `apt-get` for security errata classification, changelog tracking, and dry-run testing.
-* **Pending Reboot Detection:** Identifies unapplied updates by inspecting active processes mapped to deleted kernel/library descriptors (`needs-restarting -r` on RPM, `/var/run/reboot-required` on Debian/Ubuntu).
+* **Pending Reboot Detection:** Uses `needs-restarting -r` or `dnf needs-restarting -r` on RPM systems and checks the latest installed kernel against the running kernel. Debian/Ubuntu uses `/var/run/reboot-required`. When RPM checks cannot determine the result, the agent reports an unknown state.
 * **Minimal Resource Footprint:** Pure standard library or minimal dependency Python daemon running within an isolated sandbox.
 * **Automated Failure Recovery:** Handles intermittent network partitions gracefully with configurable retry backoffs and execution result caching.
 
@@ -159,6 +159,8 @@ If the agent restarts while the recorded process is still alive, it waits for th
 APT and DNF plans are captured before execution when their output can be parsed unambiguously. Missing plans, unsupported history formats, inaccessible logs, unexpected changes and verification failures leave the guard in place for manual review. YUM without DNF does not support automatic recovery. Recovery never repairs packages automatically.
 
 The server displays `recovering`, `recovered` or `recovery_required` while recovery is reported. HTTP failures do not interrupt the update. Stopping the systemd service or shutting down the host can still interrupt it.
+
+The server can optionally schedule a reboot after a verified update. The option is off by default. Orbit waits for the update result and the agent rechecks package consistency and the recorded target versions before scheduling the reboot. Failed or unverified updates skip the dependent reboot. Canceling the update in the queue also cancels its dependent reboot. Both server and agent must support this feature.
 
 An administrator must inspect active package-manager processes and verify the package database and installation state before removing the block file as root. Complete any necessary recovery first. Review or cancel queued tasks, especially reboots, before unblocking the agent. The next agent run can execute those tasks immediately.
 

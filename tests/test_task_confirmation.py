@@ -175,6 +175,44 @@ class ConfirmationTests(unittest.TestCase):
             self.assertEqual(agent.run_agent(), 1)
             self.assertEqual(process.call_count, 1)
 
+    def test_conditional_reboot_requires_fresh_verification(self):
+        task = {"task_id": "reboot", "action": "reboot", "requires_success_of": "update",
+                "package_manager": "apt-get", "verified_targets": {"curl:amd64": "2"}}
+        with mock.patch.object(agent, "verify_package_state", return_value=(True, "ok")), \
+             mock.patch.object(agent, "package_snapshot", return_value={"curl:amd64": ["2"]}):
+            self.assertTrue(agent.can_reboot_after_update(task))
+        with mock.patch.object(agent, "verify_package_state", return_value=(True, "ok")), \
+             mock.patch.object(agent, "package_snapshot", return_value={"curl:amd64": ["1"]}):
+            self.assertFalse(agent.can_reboot_after_update(task))
+        self.block.write_text("blocked")
+        self.assertFalse(agent.can_reboot_after_update(task))
+
+    def test_conditional_reboot_is_deferred_without_proof(self):
+        task = {"task_id": "reboot", "action": "reboot", "requires_success_of": "update"}
+        with mock.patch.object(agent, "deliver_journal", return_value=True), \
+             mock.patch.object(agent, "api_request", return_value={"tasks": [task]}), \
+             mock.patch.object(agent, "process_task") as process:
+            self.assertEqual(agent.run_agent(), 1)
+            process.assert_not_called()
+
+    def test_update_without_plan_cannot_authorize_reboot(self):
+        self.assertEqual(agent.update_verification_fields({"phase": "verified", "manager": "dnf"}), {})
+        fields = agent.update_verification_fields({"phase": "verified", "manager": "dnf",
+                                                   "plan": {"targets": {"curl.x86_64": "0:2-1"}}})
+        self.assertTrue(fields["verified_update"])
+        self.assertEqual(fields["package_manager"], "dnf")
+
+    def test_target_mismatch_fails_update_and_keeps_guard(self):
+        proc = mock.Mock(pid=123, returncode=0, **{"poll.return_value": 0})
+        with mock.patch.object(agent, "prepare_recovery_plan", return_value={"targets": {"curl.x86_64": "0:2-1"}}), \
+             mock.patch.object(agent.subprocess, "Popen", return_value=proc), \
+             mock.patch.object(agent, "process_identity", return_value=None), \
+             mock.patch.object(agent, "verify_package_state", return_value=(True, "ok")), \
+             mock.patch.object(agent, "package_snapshot", return_value={"curl.x86_64": ["0:1-1"]}):
+            status, _ = agent.supervise_update("update", ["sudo", "-n", "/usr/bin/dnf", "update"], {}, ["curl"])
+        self.assertEqual(status, "failed")
+        self.assertEqual(agent.json.loads(self.block.read_text())["phase"], "failed")
+
 
 class EvidenceTests(unittest.TestCase):
     def test_apt_history_requires_unique_marker_and_complete_transaction(self):

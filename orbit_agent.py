@@ -465,21 +465,56 @@ def check_updates() -> List[Dict[str, Any]]:
     return deduped
 
 
-def check_needs_reboot() -> bool:
-    """Verifies whether core libraries or running kernel require a system reboot."""
+def check_needs_reboot() -> Optional[bool]:
+    """Return None when reboot requirements cannot be determined."""
     if Path("/var/run/reboot-required").exists():
         return True
 
     nr_path = shutil.which("needs-restarting")
+    commands = []
     if nr_path:
+        commands.append(["sudo", "-n", nr_path, "-r"])
+    dnf_path = shutil.which("dnf")
+    if dnf_path:
+        commands.append(["sudo", "-n", dnf_path, "needs-restarting", "-r"])
+    tool_says_no = False
+    for command in commands:
         try:
-            res = subprocess.run(["sudo", "-n", nr_path, "-r"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=TIMEOUTS["reboot_check"])
-            if res.returncode == 1:
+            res = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                 universal_newlines=True, env=get_clean_env(),
+                                 timeout=TIMEOUTS["reboot_check"])
+            output = (res.stdout + "\n" + res.stderr).lower()
+            if res.returncode == 0:
+                tool_says_no = True
+                break
+            if res.returncode == 1 and "reboot" in output and any(
+                    word in output for word in ("required", "necessary", "needed", "should")):
                 return True
-        except Exception:
-            pass
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"[WARN] Reboot check failed: {exc}", file=sys.stderr)
 
-    return False
+    rpm_path = shutil.which("rpm")
+    if rpm_path:
+        try:
+            result = subprocess.run([rpm_path, "-q", "--last", "kernel-core"],
+                                    stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                    universal_newlines=True, env=get_clean_env(),
+                                    timeout=TIMEOUTS["reboot_check"])
+            if result.returncode == 0 and result.stdout.strip():
+                latest = result.stdout.splitlines()[0].split()[0]
+                if latest.startswith("kernel-core-") and latest[len("kernel-core-"):] != os.uname().release:
+                    return True
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"[WARN] Kernel reboot check failed: {exc}", file=sys.stderr)
+        if tool_says_no:
+            return False
+        print("[WARN] Reboot requirement unknown; install needs-restarting or the DNF plugin.", file=sys.stderr)
+        return None
+    if tool_says_no:
+        return False
+    if shutil.which("apt-get"):
+        return False
+    return None
 
 
 # --- TASK EXECUTION ENGINE (INJECTION-SAFE) ---
@@ -901,6 +936,13 @@ def supervise_update(task_id: str, cmd: List[str], env: Dict[str, str],
         code = proc.returncode
     log = update_log_tail()
     ok, detail = verify_package_state(manager) if code == 0 else (False, f"Update exited with code {code}.")
+    if ok and plan:
+        try:
+            inventory = package_snapshot(manager)
+            if any(version not in inventory.get(key, []) for key, version in plan["targets"].items()):
+                ok, detail = False, "Installed versions do not match the recorded update plan."
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            ok, detail = False, f"Cannot verify target versions: {exc}"
     status = "success" if ok else "failed"
     log = (log + "\n" + detail).strip()
     guard.update({"phase": "verified" if ok else "failed", "status": status, "log": log})
@@ -939,8 +981,9 @@ def recover_update_guard() -> None:
     if guard.get("phase") in ("verified", "failed", "recovery_required") and JOURNAL_FILE.exists():
         journal = json.loads(JOURNAL_FILE.read_text(encoding="utf-8"))
         if journal.get("phase") == "running" and journal.get("task_id") == guard.get("task_id"):
-            write_journal({"phase": "completed", "result": {
-                "task_id": guard["task_id"], "status": guard["status"], "log": guard["log"]}})
+            result = {"task_id": guard["task_id"], "status": guard["status"], "log": guard["log"]}
+            result.update(update_verification_fields(guard))
+            write_journal({"phase": "completed", "result": result})
             journal = json.loads(JOURNAL_FILE.read_text(encoding="utf-8"))
         if guard["phase"] == "verified" and journal.get("phase") == "completed" and journal.get("result", {}).get("task_id") == guard.get("task_id"):
             UPDATE_BLOCK_FILE.unlink()
@@ -1010,9 +1053,40 @@ def process_task(task: Dict[str, Any]) -> Tuple[str, str, bool]:
         raise ValueError("Task ID is missing")
     write_journal({"phase": "running", "task_id": task_id})
     action, status, log = execute_task(task)
-    write_journal({"phase": "completed", "result": {"task_id": task_id, "status": status, "log": log}})
+    result = {"task_id": task_id, "status": status, "log": log}
+    if action == "update" and status == "success" and UPDATE_BLOCK_FILE.exists():
+        guard = json.loads(UPDATE_BLOCK_FILE.read_text(encoding="utf-8"))
+        if guard.get("task_id") == task_id:
+            result.update(update_verification_fields(guard))
+    write_journal({"phase": "completed", "result": result})
     recover_update_guard()
     return action, status, deliver_journal()
+
+
+def update_verification_fields(guard: Dict[str, Any]) -> Dict[str, Any]:
+    plan = guard.get("plan") or {}
+    if guard.get("phase") != "verified" or not plan.get("targets"):
+        return {}
+    return {"verified_update": True, "package_manager": guard["manager"],
+            "verified_targets": plan["targets"]}
+
+
+def can_reboot_after_update(task: Dict[str, Any]) -> bool:
+    manager, targets = task.get("package_manager"), task.get("verified_targets")
+    if manager not in ("apt-get", "dnf", "yum") or not isinstance(targets, dict) or not targets:
+        return False
+    if update_is_blocked():
+        return False
+    try:
+        ok, detail = verify_package_state(manager)
+        if not ok:
+            print(f"[ERROR] Reboot deferred: {detail}", file=sys.stderr)
+            return False
+        inventory = package_snapshot(manager)
+        return all(version in inventory.get(key, []) for key, version in targets.items())
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        print(f"[ERROR] Reboot verification failed: {exc}", file=sys.stderr)
+        return False
 
 
 # --- POST-ACTION TELEMETRY AND REPORTING ---
@@ -1065,6 +1139,9 @@ def run_agent() -> int:
         tasks = response["tasks"]
         if tasks:
             for task in tasks:
+                if task.get("requires_success_of") and not can_reboot_after_update(task):
+                    print("[ERROR] Conditional reboot deferred until verification passes.", file=sys.stderr)
+                    return 1
                 action, status, delivered = process_task(task)
                 if action == "reboot" and status == "success":
                     reboot_scheduled = True
@@ -1073,6 +1150,9 @@ def run_agent() -> int:
                     return 1
                 if update_is_blocked():
                     return 1
+                if task.get("requires_success_of") and action == "reboot" and status == "success":
+                    print("[*] Conditional reboot scheduled; deferring remaining tasks.")
+                    return 0
         else:
             print("[*] No pending tasks assigned to this node.")
 
