@@ -206,7 +206,7 @@ class ConfirmationTests(unittest.TestCase):
              mock.patch.object(agent, "process_task", side_effect=[("update", "success", True),
                                 ("update", "success", True), ("reboot", "success", True)]) as process:
             self.assertEqual(agent.run_agent(), 0)
-            self.assertEqual([call.args[0] for call in process.call_args_list], updates + [reboot])
+            self.assertEqual([call[0][0] for call in process.call_args_list], updates + [reboot])
             verify.assert_called_once_with(reboot)
             self.assertEqual(request.call_count, 2)
 

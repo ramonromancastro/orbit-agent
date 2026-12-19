@@ -136,6 +136,11 @@ for cmd in curl tar python3; do
     fi
 done
 
+if [[ ! -x /usr/bin/python3 ]] || ! /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 6))'; then
+    log_error "Orbit Agent requires /usr/bin/python3 version 3.6 or newer."
+    exit 1
+fi
+
 printf "\n"
 printf "  =======================================================\n"
 printf "   Orbit Enterprise Agent - Production Installer         \n"

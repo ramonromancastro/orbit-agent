@@ -2,8 +2,14 @@
 """
 Orbit Enterprise Linux Agent (One-Shot Execution)
 Orchestration agent for Linux fleet patch management.
-Compatible with standard Python 3.6+ (No external dependencies).
+Requires Python 3.6 or newer. Uses only the standard library.
 """
+
+import sys
+
+MIN_PYTHON = (3, 6)
+if sys.version_info < MIN_PYTHON:
+    sys.exit("Orbit Agent requires Python 3.6 or newer")
 
 import argparse
 import fcntl
@@ -17,7 +23,6 @@ import shutil
 import socket
 import ssl
 import subprocess
-import sys
 import time
 import urllib.error
 import urllib.request

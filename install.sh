@@ -155,6 +155,12 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
 fi
 
+# The systemd unit uses /usr/bin/python3.
+if [[ ! -x /usr/bin/python3 ]] || ! /usr/bin/python3 -c 'import sys; sys.exit(sys.version_info < (3, 6))'; then
+    log_error "Orbit Agent requires /usr/bin/python3 version 3.6 or newer."
+    exit 1
+fi
+
 # Existing service config means credentials need not be repeated on the command line.
 if [[ ! -f "/etc/default/orbit-agent" && ! -f "/etc/sysconfig/orbit-agent" ]]; then
     if [ -z "${SERVER_URL}" ] || [ -z "${API_TOKEN}" ]; then

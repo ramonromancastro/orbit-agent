@@ -23,6 +23,8 @@
 * **Pending Reboot Detection:** Uses `needs-restarting -r` or `dnf needs-restarting -r` on RPM systems and checks the latest installed kernel against the running kernel. Debian/Ubuntu uses `/var/run/reboot-required`. When RPM checks cannot determine the result, the agent reports an unknown state.
 * **Minimal Resource Footprint:** Pure standard library or minimal dependency Python daemon running within an isolated sandbox.
 * **Automated Failure Recovery:** Handles intermittent network partitions gracefully with configurable retry backoffs and execution result caching.
+* **Supervised Updates:** Tracks package-manager progress without killing an update at the alert threshold. Verifies package state and uses recorded transaction evidence for recovery when possible.
+* **Conditional Reboots:** Rechecks the installed target versions and package consistency before scheduling a requested reboot.
 
 ## 💻 System Requirements
 
@@ -34,9 +36,9 @@
 | **Storage** | < 100 MB free space in `/opt` and `/var/lib` |
 
 ### Supported Operating Systems
-* **RHEL / Derivatives:** RHEL 7/8/9, Rocky Linux 8/9, AlmaLinux 8/9, CentOS 7/Stream.
+* **RHEL / Derivatives:** RHEL, Rocky Linux, AlmaLinux and CentOS with a supported package manager. DNF is required for RPM transaction verification and automatic recovery.
 * **Debian / Ubuntu:** Debian 10/11/12, Ubuntu 18.04/20.04/22.04/24.04 LTS.
-* **Runtimes:** Python 3.6 or higher.
+* **Runtime:** Python 3.6 or newer, with the standard library. The systemd service uses `/usr/bin/python3`; both installers check this interpreter before provisioning. Python 3.6 is end-of-life upstream, so use a distribution-supported Python where possible.
 * **Init System:** `systemd`.
 
 ## 📁 Architecture & FHS Standards
@@ -87,8 +89,8 @@ Run `sudo ./install.sh --mode update` after placing a new release in `/opt/orbit
 The `install.sh` provisioner executes the following actions:
 
 1. Creates the unprivileged system user/group `orbit-agent`.
-2. Creates `/opt/orbit-agent`, `/var/lib/orbit-agent`, and `/var/log/orbit-agent`.
-3. Prepares the Python virtual environment and installs local requirements.
+2. Creates `/opt/orbit-agent` and `/var/lib/orbit-agent`.
+3. Configures the service environment and validates the sudoers rules.
 4. Deploys and enables the `orbit-agent.service` and `orbit-agent.timer` systemd units.
 
 Update mode preserves the service configuration file, node state, existing service account, and ownership and permissions of the application and state directories. It replaces `/etc/sudoers.d/orbit-agent`, the systemd service and timer units, and their `.conf` drop-ins with the release defaults. It does not enable a disabled timer or start the agent service. If the timer was active, it is restarted so the updated schedule takes effect.
@@ -146,7 +148,7 @@ sudo journalctl -u orbit-agent.service -f
 
 The server retains due tasks until it saves their results. The agent records each task in `/var/lib/orbit-agent/task_journal.json` before execution and retries an unacknowledged result on its next run. A local lock prevents overlapping agent runs on the same host.
 
-If the agent stops during execution, the outcome may be unknown. On restart it reports the task as failed with a request for manual review and does not execute it again. Inspect the host before scheduling a replacement. This mechanism assumes a persistent local journal and a unique node identity.
+If the agent stops during execution, the outcome may be unknown. On restart it attempts update recovery using the update guard and transaction evidence. When the outcome cannot be established, it reports failure and avoids re-execution. Inspect the host before scheduling a replacement. This mechanism assumes a persistent local journal and a unique node identity.
 
 Update both the server and agents before resuming task scheduling. Older agents lack the local journal and cannot provide the same duplicate protection.
 
@@ -160,19 +162,19 @@ APT and DNF plans are captured before execution when their output can be parsed 
 
 The server displays `recovering`, `recovered` or `recovery_required` while recovery is reported. HTTP failures do not interrupt the update. Stopping the systemd service or shutting down the host can still interrupt it.
 
-The server can optionally schedule a reboot after a verified update. The option is off by default. After processing the current batch and receiving acknowledgement for successful updates, the agent immediately checks for their dependent reboots in the same run. It rechecks package consistency and recorded target versions before scheduling a reboot. Failed or unverified updates skip the dependent reboot. Canceling the update in the queue also cancels its dependent reboot. Both server and agent must support this feature.
+The server can optionally schedule a reboot after a verified update. The option is off by default. With agent 1.0.1 or later, after processing the current batch and receiving acknowledgement for successful updates, the agent immediately checks for their dependent reboots in the same run. It rechecks package consistency and recorded target versions before scheduling a reboot for one minute later. For example, if task 2 of 5 has a dependent reboot, the agent finishes the current batch before checking for that reboot. Failed or unverified updates skip the dependent reboot. Canceling the update in the queue also cancels its dependent reboot. Both server and agent must support this feature. If communication fails, the agent stops and retries result delivery on a later run.
 
 An administrator must inspect active package-manager processes and verify the package database and installation state before removing the block file as root. Complete any necessary recovery first. Review or cancel queued tasks, especially reboots, before unblocking the agent. The next agent run can execute those tasks immediately.
 
 ## 🔒 Security Model
 
-* **Sandboxed Systemd Execution:** Includes directives such as `ProtectSystem=full`, `PrivateTmp=true`, and restricted write targets limited to operational folders (`/var/lib/orbit-agent`).
+* **Systemd Execution:** The unit runs as `orbit-agent` with `ProtectHome=true`, `PrivateTmp=true` and a read-only application directory. `ProtectSystem=false` allows authorized package updates through sudo.
 * **Controlled Privilege Escalation:** When invoking package managers (`dnf`, `apt`), the daemon switches execution contexts only for authorized binary wrappers via `sudoers` drop-in rules (`/etc/sudoers.d/orbit-agent`).
-* **Encrypted Communication:** All communications run over TLS (HTTPS).
+* **Encrypted Communication:** Configure an HTTPS server URL and a trusted CA. The agent also accepts HTTP URLs; use HTTPS in production.
 
 ## 📄 License
 
-Orbit Agent is released under the **Apache License, Version 2.0**. This allows integration into diverse enterprise environments and proprietary deployment workflows without copyleft viral constraints on surrounding host software. Refer to the [LICENSE](https://www.google.com/search?q=LICENSE) file for details.
+Orbit Agent is released under the **Apache License, Version 2.0**. See [LICENSE](LICENSE).
 
 ## 🤖 Acknowledgments & Development Note
 
