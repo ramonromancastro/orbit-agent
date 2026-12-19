@@ -160,7 +160,7 @@ APT and DNF plans are captured before execution when their output can be parsed 
 
 The server displays `recovering`, `recovered` or `recovery_required` while recovery is reported. HTTP failures do not interrupt the update. Stopping the systemd service or shutting down the host can still interrupt it.
 
-The server can optionally schedule a reboot after a verified update. The option is off by default. Orbit waits for the update result and the agent rechecks package consistency and the recorded target versions before scheduling the reboot. Failed or unverified updates skip the dependent reboot. Canceling the update in the queue also cancels its dependent reboot. Both server and agent must support this feature.
+The server can optionally schedule a reboot after a verified update. The option is off by default. After processing the current batch and receiving acknowledgement for successful updates, the agent immediately checks for their dependent reboots in the same run. It rechecks package consistency and recorded target versions before scheduling a reboot. Failed or unverified updates skip the dependent reboot. Canceling the update in the queue also cancels its dependent reboot. Both server and agent must support this feature.
 
 An administrator must inspect active package-manager processes and verify the package database and installation state before removing the block file as root. Complete any necessary recovery first. Review or cancel queued tasks, especially reboots, before unblocking the agent. The next agent run can execute those tasks immediately.
 

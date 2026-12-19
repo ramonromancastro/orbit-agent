@@ -1137,8 +1137,14 @@ def run_agent() -> int:
             print("[ERROR] Task retrieval failed or response is invalid; stopping execution.", file=sys.stderr)
             return 1
         tasks = response["tasks"]
-        if tasks:
+        completed_updates = set()
+        processed_ids = set()
+        followup = False
+        while tasks:
             for task in tasks:
+                task_id = task.get("task_id")
+                if task_id in processed_ids:
+                    continue
                 if task.get("requires_success_of") and not can_reboot_after_update(task):
                     print("[ERROR] Conditional reboot deferred until verification passes.", file=sys.stderr)
                     return 1
@@ -1148,12 +1154,27 @@ def run_agent() -> int:
                 if not delivered:
                     print("[ERROR] Result delivery failed; stopping remaining tasks.", file=sys.stderr)
                     return 1
+                processed_ids.add(task_id)
+                if action == "update" and status == "success":
+                    completed_updates.add(task_id)
                 if update_is_blocked():
                     return 1
                 if task.get("requires_success_of") and action == "reboot" and status == "success":
                     print("[*] Conditional reboot scheduled; deferring remaining tasks.")
                     return 0
-        else:
+            if followup or not completed_updates:
+                break
+            # The server releases dependent reboots only after storing the update
+            # result. Fetch them now, without waiting for the next timer tick.
+            response = api_request(f"/api/v1/agent/{NODE_UUID}/tasks", method="GET")
+            if not isinstance(response, dict) or not isinstance(response.get("tasks"), list):
+                print("[ERROR] Follow-up task retrieval failed; stopping.", file=sys.stderr)
+                return 1
+            tasks = [task for task in response["tasks"]
+                     if task.get("action") == "reboot" and task.get("requires_success_of") in completed_updates
+                     and task.get("task_id") not in processed_ids]
+            followup = True
+        if not response["tasks"] and not processed_ids:
             print("[*] No pending tasks assigned to this node.")
 
         # 2. Enviar reporte consolidado pasando el estado del reinicio

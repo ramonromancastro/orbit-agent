@@ -195,6 +195,28 @@ class ConfirmationTests(unittest.TestCase):
             self.assertEqual(agent.run_agent(), 1)
             process.assert_not_called()
 
+    def test_conditional_reboot_is_fetched_in_same_cycle_after_update_ack(self):
+        updates = [{"task_id": "u1", "action": "update"}, {"task_id": "u2", "action": "update"}]
+        reboot = {"task_id": "r1", "action": "reboot", "requires_success_of": "u2",
+                  "package_manager": "dnf", "verified_targets": {"curl.x86_64": "0:2-1"}}
+        followup = updates + [{"task_id": "other", "action": "update"}, reboot]
+        with mock.patch.object(agent, "deliver_journal", return_value=True), \
+             mock.patch.object(agent, "api_request", side_effect=[{"tasks": updates}, {"tasks": followup}]) as request, \
+             mock.patch.object(agent, "can_reboot_after_update", return_value=True) as verify, \
+             mock.patch.object(agent, "process_task", side_effect=[("update", "success", True),
+                                ("update", "success", True), ("reboot", "success", True)]) as process:
+            self.assertEqual(agent.run_agent(), 0)
+            self.assertEqual([call.args[0] for call in process.call_args_list], updates + [reboot])
+            verify.assert_called_once_with(reboot)
+            self.assertEqual(request.call_count, 2)
+
+    def test_unacknowledged_update_never_fetches_reboot(self):
+        with mock.patch.object(agent, "deliver_journal", return_value=True), \
+             mock.patch.object(agent, "api_request", return_value={"tasks": [{"task_id": "u1", "action": "update"}]}) as request, \
+             mock.patch.object(agent, "process_task", return_value=("update", "success", False)):
+            self.assertEqual(agent.run_agent(), 1)
+            self.assertEqual(request.call_count, 1)
+
     def test_update_without_plan_cannot_authorize_reboot(self):
         self.assertEqual(agent.update_verification_fields({"phase": "verified", "manager": "dnf"}), {})
         fields = agent.update_verification_fields({"phase": "verified", "manager": "dnf",
